@@ -61,7 +61,7 @@ function readLiveObservations(value: unknown, rows: readonly ScheduleGame[]): Li
   return observations;
 }
 
-type OrderedScore = { game: ScheduleGame; proof?: LiveObservation; archived: boolean; finalAt?: number };
+type OrderedScore = { game: ScheduleGame; proof?: LiveObservation; archived: boolean; finalAt?: number; comparisonEpoch?: number; pendingFinal?: { home: number; away: number } };
 type ScoreOrder = ReadonlyMap<string, OrderedScore>;
 type ScoreSnapshot = {
   games: ScheduleGame[]; archivedFinalGameIds: string[]; liveObservations: LiveObservations;
@@ -87,13 +87,17 @@ function conflictsWithFinal(game: ScheduleGame, other: ScheduleGame) {
   return other.gameId === game.gameId ? !sameMatch : sameMatch;
 }
 
+function uniqueFinalIdentity(game: ScheduleGame, slate: readonly ScheduleGame[]) {
+  return slate.filter(row => row.gameId === game.gameId).length === 1 &&
+    !slate.some(row => conflictsWithFinal(game, row));
+}
+
 function rememberedScore(game: ScheduleGame, proof: LiveObservation | undefined, archived: boolean, now: number,
   slate: readonly ScheduleGame[]): OrderedScore {
   // Store the time of acceptance, never a new source timestamp: an impossible
   // early score must not become trustworthy because a fallback arrived later.
-  const accepted = game.gameStatus === 3 && slate.filter(row => row.gameId === game.gameId).length === 1 &&
-    isCredibleScoreboardFinal({ ...game, gameTimeUTC: game.gameDateTimeUTC }, now) &&
-    !slate.some(row => conflictsWithFinal(game, row));
+  const accepted = game.gameStatus === 3 && uniqueFinalIdentity(game, slate) &&
+    isCredibleScoreboardFinal({ ...game, gameTimeUTC: game.gameDateTimeUTC }, now);
   return { game, proof, archived, finalAt: accepted ? now : undefined };
 }
 
@@ -133,7 +137,7 @@ function reconcileTerminalFallback(order: ScoreOrder, slate: readonly ScheduleGa
 // A newer request can carry an older snapshot. Order only comparable rows in
 // this date/zone, never point totals: an actual correction can lower a score.
 function orderScores(rows: ScheduleGame[], rawProofs: unknown, archived: Set<unknown>,
-  previous: ScoreSnapshot | null, now: number) {
+  previous: ScoreSnapshot | null, now: number, comparisonEpoch: number) {
   const order = new Map(previous?.order);
   const proofs = { ...readLiveObservations(rawProofs, rows) };
   const archivedIds: string[] = [];
@@ -142,7 +146,7 @@ function orderScores(rows: ScheduleGame[], rawProofs: unknown, archived: Set<unk
     for (const game of previous.games) {
       const key = scoreIdentity(game), proof = previous.liveObservations[game.gameId];
       if (key && (game.gameStatus === 3 || (proof && proof.observedAt <= now))) {
-        order.set(key, rememberedScore(game, proof, previous.archivedFinalGameIds.includes(game.gameId), now, previous.games));
+        order.set(key, { ...rememberedScore(game, proof, previous.archivedFinalGameIds.includes(game.gameId), now, previous.games), comparisonEpoch: 0 });
       }
     }
   }
@@ -165,6 +169,35 @@ function orderScores(rows: ScheduleGame[], rawProofs: unknown, archived: Set<unk
       if (prior.archived) archivedIds.push(gameId);
       return prior.game;
     }
+    const candidateFinal = gameStatus === 3 ? rememberedScore(game, incoming, saved, now, rows) : null;
+    if (prior?.pendingFinal && prior.comparisonEpoch === comparisonEpoch && candidateFinal && saved) {
+      if (!uniqueFinalIdentity(game, rows)) return game;
+      // An archive can corroborate the confirmed score, but cannot order two
+      // conflicting ordinary results. Never transfer an unrelated archive mark.
+      const confirmsSameScore = candidateFinal.finalAt !== undefined &&
+        game.homeTeam.score === prior.game.homeTeam.score && game.awayTeam.score === prior.game.awayTeam.score;
+      if (confirmsSameScore) {
+        order.set(key, { ...candidateFinal, comparisonEpoch, pendingFinal: prior.pendingFinal });
+        archivedIds.push(gameId);
+        return game;
+      }
+      if (prior.archived) archivedIds.push(gameId);
+      return prior.game;
+    }
+    if (prior?.finalAt !== undefined && prior.comparisonEpoch === comparisonEpoch &&
+        (!prior.archived || prior.pendingFinal) && candidateFinal && !saved) {
+      if (!uniqueFinalIdentity(game, rows)) return game;
+      if (prior.archived) archivedIds.push(gameId);
+      const home = game.homeTeam.score, away = game.awayTeam.score;
+      if (candidateFinal.finalAt === undefined) return prior.game;
+      if (home !== prior.game.homeTeam.score || away !== prior.game.awayTeam.score) {
+        if (home !== prior.pendingFinal?.home || away !== prior.pendingFinal?.away) {
+          order.set(key, { ...prior, pendingFinal: { home, away } });
+        }
+        return prior.game;
+      }
+      if (prior.pendingFinal) return prior.game;
+    }
     if (gameStatus === 2 && prior?.proof && (!incoming || incoming.observedAt <= prior.proof.observedAt)) {
       // An omitted row, a failed request or a missing clock breaks continuity.
       // Only a strictly newer observation may then turn LIVE back on.
@@ -177,7 +210,7 @@ function orderScores(rows: ScheduleGame[], rawProofs: unknown, archived: Set<unk
     }
     if (gameStatus === 3 || incoming) {
       order.delete(key);
-      order.set(key, rememberedScore(game, incoming, saved, now, rows));
+      order.set(key, { ...(candidateFinal ?? rememberedScore(game, incoming, saved, now, rows)), comparisonEpoch });
     }
     if (saved) archivedIds.push(gameId);
     return game;
@@ -242,13 +275,20 @@ function isFresh(clock: LiveClock | null, key: string, observedAt: number | unde
     clock.now - observedAt < LIVE_WINDOW_MS && observedAt > (clock.expired[key] ?? 0);
 }
 
-type GridFocusProps = { scope: string; arrangement: string; children: ReactNode };
-type GridFocusSnapshot = { focused: Element; card: Element; bottom: number; ring: number; topEdge: number; navEdge: number };
+type GridFocusProps = {
+  scope: string; arrangement: string; pendingLinks?: ReadonlySet<string>; children: ReactNode;
+};
+type GridFocusSnapshot = {
+  focused: Element; card: Element; bottom: number; height: number; ring: number;
+  topEdge: number; navEdge: number; desktopPending: boolean;
+};
+
+const GAME_CARD_LINK = 'a[aria-label][href^="/game/"]';
 
 function cardInGrid(grid: HTMLElement, target: Element) {
   let card = target;
   while (card.parentElement && card.parentElement !== grid) card = card.parentElement;
-  return card.parentElement === grid && card.querySelector('a[aria-label][href^="/game/"]') ? card : null;
+  return card.parentElement === grid && card.querySelector(GAME_CARD_LINK) ? card : null;
 }
 
 function mobileFocusFrame(document: Document, view: Window) {
@@ -260,8 +300,24 @@ function mobileFocusFrame(document: Document, view: Window) {
     : null;
 }
 
-// The snapshot precedes DOM movement. A normal score update with unchanged
-// groups/order does not read layout, and an unrelated control never qualifies.
+function desktopFocusFrame(doc: Document, view: Window, x: number) {
+  const viewport = view.visualViewport;
+  const top = viewport?.offsetTop ?? 0;
+  const left = viewport?.offsetLeft ?? 0;
+  const navEdge = top + (viewport?.height ?? view.innerHeight);
+  let topEdge = top;
+  for (const selector of ['nav[aria-label="Main navigation"]',
+    '[role="navigation"][aria-label="Date navigation"], [role="navigation"][aria-label="日期导航"]']) {
+    const rect = doc.querySelector(selector)?.getBoundingClientRect();
+    if (rect && rect.height > 0 && rect.left <= x && rect.right >= x && rect.top < navEdge) {
+      topEdge = Math.max(topEdge, rect.bottom);
+    }
+  }
+  return { top: topEdge, navEdge, left, right: left + (viewport?.width ?? view.innerWidth) };
+}
+
+// The snapshot precedes DOM movement. Read layout for a group move (mobile)
+// or a newly pending result on the focused game itself (desktop).
 export class GameFocusGrid extends Component<GridFocusProps> {
   private grid = createRef<HTMLDivElement>();
   private pointerFocus: Element | null = null;
@@ -271,27 +327,43 @@ export class GameFocusGrid extends Component<GridFocusProps> {
   };
 
   getSnapshotBeforeUpdate(previous: GridFocusProps): GridFocusSnapshot | null {
-    if (previous.scope !== this.props.scope || previous.arrangement === this.props.arrangement) return null;
+    if (previous.scope !== this.props.scope) return null;
+    const moved = previous.arrangement !== this.props.arrangement;
+    const pending = this.props.pendingLinks;
+    if (!moved && (!pending || !Array.from(pending).some(href => !previous.pendingLinks?.has(href)))) return null;
     const grid = this.grid.current;
     const doc = grid?.ownerDocument;
     const focused = doc?.activeElement;
     if (!grid || !doc || !focused || doc.visibilityState === "hidden" || !doc.hasFocus() ||
         this.pointerFocus === focused || !grid.contains(focused) || !focused.matches(":focus-visible")) return null;
     const card = cardInGrid(grid, focused);
+    if (!card) return null;
     const view = doc.defaultView ?? window;
-    const frame = card && mobileFocusFrame(doc, view);
-    if (!card || !frame) return null;
+    const mobile = mobileFocusFrame(doc, view);
+    if (mobile) {
+      if (!moved) return null;
+    } else {
+      const href = card.querySelector(GAME_CARD_LINK) === focused ? focused.getAttribute("href") : null;
+      if (!href || !pending?.has(href) || previous.pendingLinks?.has(href)) return null;
+    }
 
     const rect = focused.getBoundingClientRect(), outline = view.getComputedStyle(focused);
+    const x = rect.left + rect.width / 2;
+    const frame = mobile ?? desktopFocusFrame(doc, view, x);
     const ring = Math.max(0, (parseFloat(outline.outlineWidth) || 0) + (parseFloat(outline.outlineOffset) || 0));
-    if (!rect.width || !rect.height || rect.top - ring < frame.top || rect.bottom + ring > frame.navEdge ||
+    // On desktop the link body must have been visible, but the old lower
+    // outline may already be clipped, and native Tab scrolling can round the
+    // link's bottom by one CSS pixel.
+    if (!rect.width || !rect.height || rect.top - ring < frame.top ||
+        rect.bottom + (mobile ? ring : -1) > frame.navEdge ||
         rect.left >= frame.right || rect.right <= frame.left) return null;
     // A sticky header or another overlay may already obscure the target.
-    const x = rect.left + rect.width / 2;
     const edge = Math.min(1, rect.height / 2);
     if (!card.contains(doc.elementFromPoint(x, rect.top + edge)) ||
-        !card.contains(doc.elementFromPoint(x, rect.bottom - edge))) return null;
-    return { focused, card, bottom: rect.bottom, ring, topEdge: frame.top, navEdge: frame.navEdge };
+        !card.contains(doc.elementFromPoint(x, mobile ? rect.bottom - edge :
+          Math.min(rect.bottom - edge, frame.navEdge - 1)))) return null;
+    return { focused, card, bottom: rect.bottom, height: rect.height, ring, topEdge: frame.top,
+      navEdge: frame.navEdge, desktopPending: mobile === null };
   }
 
   componentDidUpdate(_previous: GridFocusProps, _state: unknown, snapshot: GridFocusSnapshot | null) {
@@ -303,10 +375,12 @@ export class GameFocusGrid extends Component<GridFocusProps> {
         this.pointerFocus === focused || !focused.isConnected || !focused.matches(":focus-visible") ||
         cardInGrid(grid, focused) !== card) return;
     const view = doc.defaultView ?? window;
-    const frame = mobileFocusFrame(doc, view);
-    if (!frame || frame.top !== snapshot.topEdge || frame.navEdge !== snapshot.navEdge) return;
-
+    const mobile = mobileFocusFrame(doc, view);
+    if (mobile ? snapshot.desktopPending : !snapshot.desktopPending) return;
     const rect = focused.getBoundingClientRect();
+    const frame = mobile ?? desktopFocusFrame(doc, view, rect.left + rect.width / 2);
+    if (frame.navEdge !== snapshot.navEdge ||
+        (snapshot.desktopPending ? rect.height <= snapshot.height : frame.top !== snapshot.topEdge)) return;
     const delta = Math.ceil(rect.bottom + ring - frame.navEdge);
     if (rect.bottom <= bottom || rect.left >= frame.right || rect.right <= frame.left ||
         delta <= 0 || rect.top - delta - ring < frame.top) return;
@@ -343,14 +417,14 @@ export default function GamesList({ selectedDate, initialGames, initialLiveObser
   const requestKey = `${selectedDate}:${timeZone ?? "local"}`;
   const [{ games: responseGames, archivedFinalGameIds, navigation, planned, espn: responseEspn,
     espnSupplemental: responseSupplemental, key: responseKey, archivedFinalIdentities,
-    retainedNba, previousFinals, staleNba, staleEspn, liveObservations, retryLive, receivedAt }, setResults] = useState<ScoreSnapshot & {
+    retainedNba, previousFinals, staleNba, staleEspn, liveObservations, retryLive, receivedAt, order, comparisonEpoch, answeredEpoch }, setResults] = useState<ScoreSnapshot & {
     navigation: ScheduleNavigation | null; planned: PlannedFixtureView | null;
     espn: EspnScoreboardView | null; espnSupplemental: boolean; key: string;
     archivedFinalIdentities: ArchivedFinalIdentity[];
     retainedNba: boolean; previousFinals: boolean; staleEspn: boolean;
-    retryLive: boolean;
+    retryLive: boolean; comparisonEpoch: number; answeredEpoch: number;
   }>({
-    order: null, receivedAt: null, games: initialGames || [], navigation: null, planned: null, espn: null, espnSupplemental: false,
+    order: null, comparisonEpoch: 0, answeredEpoch: 0, receivedAt: null, games: initialGames || [], navigation: null, planned: null, espn: null, espnSupplemental: false,
     key: requestKey, archivedFinalGameIds: [], archivedFinalIdentities: [], retainedNba: false, previousFinals: false, staleNba: false, staleEspn: false,
     liveObservations: readLiveObservations(initialLiveObservations, initialGames ?? []), retryLive: false,
   });
@@ -358,9 +432,17 @@ export default function GamesList({ selectedDate, initialGames, initialLiveObser
   const [errorKey, setErrorKey] = useState<string | null>(null);
   const initialSeedKey = useRef(initialGames?.length ? requestKey : null);
   const [requests] = useState(createLatestRequestGate);
+  // Track actual request scope even when an intervening date never finishes loading.
+  const finalScope = useRef({ key: "", epoch: 0 });
   // Gate every score consumer before date/timezone effects run. Retained scores
   // and errors only belong to their requested day and timezone scope.
-  const hasMatchingResults = responseKey === requestKey;
+  const unsettledConflictScope = answeredEpoch !== comparisonEpoch &&
+    responseGames.some(game => {
+      const key = scoreIdentity(game);
+      const record = key ? order?.get(key) : undefined;
+      return record?.game === game && !!record.pendingFinal;
+    });
+  const hasMatchingResults = responseKey === requestKey && !unsettledConflictScope;
   const games = useMemo(() => hasMatchingResults ? responseGames : [], [responseGames, hasMatchingResults]);
   const error = errorKey === requestKey;
   const espnSupplemental = hasMatchingResults && responseSupplemental && games.length > 0;
@@ -378,7 +460,12 @@ export default function GamesList({ selectedDate, initialGames, initialLiveObser
     const { signal } = request;
     const key = `${date}:${timeZone ?? "local"}`;
     const requestedTimeZone = timeZone ?? localTz();
-    setResults((previous) => ({ ...previous, navigation: null, planned: null }));
+    const scope = `${date}:${requestedTimeZone}`;
+    if (scope !== finalScope.current.key) {
+      finalScope.current = { key: scope, epoch: finalScope.current.epoch + Number(finalScope.current.key !== "") };
+    }
+    const epoch = finalScope.current.epoch;
+    setResults((previous) => ({ ...previous, navigation: null, planned: null, comparisonEpoch: epoch }));
     try {
       const gamesRes = await fetch(`/api/games?date=${date}&tz=${encodeURIComponent(requestedTimeZone)}&navigation=1`, { signal });
       if (!gamesRes.ok) throw new Error("Failed to fetch games");
@@ -397,8 +484,8 @@ export default function GamesList({ selectedDate, initialGames, initialLiveObser
       const archived = new Set(Array.isArray(gamesJson.archivedFinalGameIds) ? gamesJson.archivedFinalGameIds : []);
       const receivedAt = Date.now();
       setResults(previous => {
-        const sameScope = previous.key === key;
-        const ordered = orderScores(rawGames, gamesJson.liveObservations, archived, sameScope ? previous : null, receivedAt);
+        const sameScope = previous.key === key && previous.answeredEpoch === epoch;
+        const ordered = orderScores(rawGames, gamesJson.liveObservations, archived, sameScope ? previous : null, receivedAt, epoch);
         const presentIds = new Set(ordered.games.map(game => game.gameId));
         // Keep explicit archive receipts separate from a previous response.
         // Never retain an ordinary live NBA card as current.
@@ -410,15 +497,26 @@ export default function GamesList({ selectedDate, initialGames, initialLiveObser
         const { view, remembered } = reconcileTerminalFallback(ordered.order, [...ordered.games, ...retained],
           retainEspn ? previous.espn : nextEspn, providerFailed, sameScope ? previous.games : [], receivedAt);
         const previousFinals = remembered.length > 0;
+        const displayed = [...ordered.games, ...retained];
+        const archiveIds = [...ordered.archivedIds, ...retainedIds];
+        const displayedArchives = new Set(displayed.filter(row => archiveIds.includes(row.gameId)));
+        const incomingArchives = new Set(rawGames.filter(row => archived.has(row.gameId) && displayedArchives.has(row)).map(row => row.gameId));
+        const previousArchives = new Set(sameScope
+          ? previous.games.filter(row => displayedArchives.has(row) && previous.archivedFinalGameIds.includes(row.gameId)).map(row => row.gameId)
+          : []);
+        // The identity receipt contains no scores. Its evidence belongs to
+        // the source row, not another result for the same matchup.
+        const incomingReceipts = normalizeArchivedFinalIdentities(gamesJson.archivedFinalIdentities, rawGames)
+          .filter(receipt => incomingArchives.has(receipt.nbaGameId));
+        const receiptIds = new Set(incomingReceipts.map(receipt => receipt.nbaGameId));
+        const receipts = [...incomingReceipts, ...previous.archivedFinalIdentities.filter(
+          receipt => previousArchives.has(receipt.nbaGameId) && !receiptIds.has(receipt.nbaGameId))];
         return {
           games: retained.length || previousFinals ? [...ordered.games, ...retained, ...remembered] : ordered.games,
           previousFinals,
-          order: ordered.order, receivedAt,
-          archivedFinalGameIds: [...ordered.archivedIds, ...retainedIds],
-          archivedFinalIdentities: [
-            ...normalizeArchivedFinalIdentities(gamesJson.archivedFinalIdentities, ordered.games),
-            ...previous.archivedFinalIdentities.filter(identity => retainedIds.has(identity.nbaGameId)),
-          ],
+          order: ordered.order, receivedAt, comparisonEpoch: epoch, answeredEpoch: epoch,
+          archivedFinalGameIds: archiveIds,
+          archivedFinalIdentities: normalizeArchivedFinalIdentities(receipts, displayed),
           retainedNba: retained.length > 0,
           staleNba: false,
           staleEspn: retainEspn,
@@ -436,7 +534,7 @@ export default function GamesList({ selectedDate, initialGames, initialLiveObser
       if (request.isCurrent()) {
         setErrorKey(key);
         setResults(previous => {
-          if (previous.key !== key) return previous;
+          if (previous.key !== key || previous.answeredEpoch !== epoch) return previous;
           // A whole-request failure on the ordinary NBA view does not mean
           // the previous scores were replaced. Keep them visible as stale and
           // keep polling if relevant. Never revive live rows in a mixed view.
@@ -506,9 +604,21 @@ export default function GamesList({ selectedDate, initialGames, initialLiveObser
     ? (isZh ? "刷新失败，正在显示上次成功获取的 ESPN 比分。" : "Refresh failed. Showing the last successfully retrieved ESPN scores.")
     : retainedNba ? t.home.refreshFailed : (isZh ? "比分刷新失败。" : "Refresh failed.");
 
+  const pendingFinals = useMemo(() => {
+    const pending = new Map<ScheduleGame, NonNullable<OrderedScore["pendingFinal"]>>();
+    if (hasMatchingResults && order) for (const game of final) {
+      const key = scoreIdentity(game);
+      const record = key ? order.get(key) : undefined;
+      if (record?.game === game && record.comparisonEpoch === comparisonEpoch && record.pendingFinal && uniqueFinalIdentity(game, games)) {
+        pending.set(game, record.pendingFinal);
+      }
+    }
+    return pending;
+  }, [hasMatchingResults, order, final, games, comparisonEpoch]);
   const gameOfTheDay = useMemo(() => {
-    if (final.length === 0) return null;
-    const closest = final.reduce((best, g) => {
+    const eligible = final.filter(game => !pendingFinals.has(game));
+    if (eligible.length === 0) return null;
+    const closest = eligible.reduce((best, g) => {
       const diff = Math.abs(g.homeTeam.score - g.awayTeam.score);
       const bestDiff = Math.abs(best.homeTeam.score - best.awayTeam.score);
       return diff < bestDiff ? g : best;
@@ -516,7 +626,7 @@ export default function GamesList({ selectedDate, initialGames, initialLiveObser
     const margin = Math.abs(closest.homeTeam.score - closest.awayTeam.score);
     if (margin > 20) return null;
     return { ...closest, margin };
-  }, [final]);
+  }, [final, pendingFinals]);
 
   // Date breakdown for hero display — must run before any early return (rules-of-hooks)
   const dateObj = useMemo(() => new Date(selectedDate + "T12:00:00"), [selectedDate]);
@@ -644,6 +754,7 @@ export default function GamesList({ selectedDate, initialGames, initialLiveObser
       {/* ─── Game of the Day featured tile ─────────────────── */}
       {gameOfTheDay && (
         <Link
+          key={scoreIdentity(gameOfTheDay) ?? gameOfTheDay.gameId}
           href={gameDetailUrl(gameOfTheDay.gameId, timeZone)}
           prefetch={timeZone ? false : undefined}
           className="glass-tile glass-tile-featured block mt-5 cursor-pointer relative overflow-hidden group"
@@ -727,6 +838,9 @@ export default function GamesList({ selectedDate, initialGames, initialLiveObser
 
           {/* Keep keyed cards mounted when they move between status groups. */}
           <GameFocusGrid scope={requestKey}
+            pendingLinks={pendingFinals.size > 0
+              ? new Set(Array.from(pendingFinals.keys(), game => gameDetailUrl(game.gameId, timeZone)))
+              : undefined}
             arrangement={JSON.stringify(cardGroups.map(({ id, rows }) => [id, rows.map(({ gameId }) => gameId)]))}>
             {cardGroups.flatMap(({ id, rows, title }, index) => {
               const live = id === "live";
@@ -753,6 +867,7 @@ export default function GamesList({ selectedDate, initialGames, initialLiveObser
                 ...rows.map(game => {
                   const observedAt = tracking ? observations[game.gameId]?.observedAt : undefined;
                   return <GameCard key={scoreIdentity(game) ?? game.gameId} game={game} timeZone={timeZone} stale={tracking ? stale : undefined}
+                    pendingFinal={pendingFinals.get(game)}
                     observedAt={clock && observedAt !== undefined && observedAt <= clock.now ? observedAt : undefined} />;
                 }),
               ];

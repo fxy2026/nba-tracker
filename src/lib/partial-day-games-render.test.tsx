@@ -1,4 +1,4 @@
-import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
+import { createElement, isValidElement, type ComponentProps, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getTranslations } from "@/locales";
@@ -31,6 +31,7 @@ vi.mock("@/components/LiveScoreRefresher", () => ({ default: () => null }));
 vi.mock("@/components/TodayStars", () => ({ default: () => null }));
 vi.mock("@/components/TeamLogo", () => ({default:()=>null}));
 vi.mock("@/components/GameCard", () => ({default:({game,stale}:{game:ScheduleGame;stale?:boolean})=><a href={`/game/${game.gameId}`} data-away={game.awayTeam.score} data-stale={stale||undefined}>{game.gameId}</a>}));
+import GameCard from "@/components/GameCard";
 import GamesList from "@/components/GamesList";
 import LiveScoreRefresher from "@/components/LiveScoreRefresher";
 import ScoreTicker from "@/components/ScoreTicker";
@@ -107,19 +108,46 @@ describe("separate NBA and supplemental ESPN groups",()=>{
     const delayed=sameGame("90001",{status:"live",statusText:"Q2 6:04"});
     const different=sameGame("90002",{status:"live",statusText:"Q4",tipoffUTC:"2026-12-15T04:00:00.000Z"});
     const fallback={...provider(date,sg,"90001",new Date().toISOString()),games:[delayed,different]};
+    // Keep the list-level checks separate: both the fallback notice and
+    // the actual card may say "previously confirmed" for different reasons.
+    const {default:RealGameCard}=await vi.importActual<typeof import("@/components/GameCard")>("@/components/GameCard");
+    function checkFinal({tree,html}:ReturnType<typeof render>,pending?:number) {
+      const cards=children(tree).filter(node=>node.type===GameCard);
+      expect(cards).toHaveLength(1);
+      const [card]=cards;
+      if (!isValidElement<ComponentProps<typeof GameCard>>(card)) throw new Error("Expected a game card");
+      expect(html).toContain('data-away="115"');
+      const actual=renderToStaticMarkup(<RealGameCard {...card.props}/>);
+      expect(actual).toContain('href="/game/'+otherId);
+      expect(actual).toContain('aria-label="LAL 115 vs BOS 109 — ');
+      const label=locale==="zh"?"上次确认的终场 · 暂无法确认更新":"Previously confirmed final · Update not verified";
+      const received=locale==="zh"?"收到的待核比分：":"Received score awaiting verification:";
+      if (pending===undefined) {
+        expect(actual).not.toContain(label);
+        expect(actual).not.toContain(received);
+        return;
+      }
+      expect(actual).toContain('aria-label="LAL 115 vs BOS 109 — '+label+'"');
+      expect(actual.split(received)).toHaveLength(2);
+      expect(actual).toContain(locale==="zh"
+        ? received+"客队 LAL "+pending+"，主队 BOS 109"
+        : received+" away LAL "+pending+", home BOS 109");
+      expect(actual).not.toContain("Q2 6:04");
+    }
     const corrected={...newFinal,awayTeam:{...newFinal.awayTeam,score:116}};
     fetcher.mockResolvedValueOnce(reply([newFinal])).mockResolvedValueOnce(reply([corrected]))
       .mockResolvedValueOnce(reply([],fallback)).mockResolvedValueOnce(reply([], {...fallback,games:[delayed]}))
       .mockResolvedValueOnce(reply([{...newFinal,awayTeam:{...newFinal.awayTeam,score:114}}]));
     start();await settle();
+    checkFinal(render());
     refresh(render().tree);await settle();
-    expect(render().html).toContain('data-away="116"');
+    checkFinal(render(),116);
     for (const alsoDifferent of [true,false]) {
       refresh(render().tree);await settle();
       const result=render();
       expect(result.html).not.toContain(mismatch("90001"));
       expect(result.html.includes(mismatch("90002"))).toBe(alsoDifferent);
-      expect(result.html).toContain('data-away="116"');
+      checkFinal(result,116);
       expect(result.html).not.toContain(locale==="zh"?"场已保存的 NBA 终场":"archived NBA finals");
       expect(result.html).toContain(locale==="zh"?"上次确认的终场":"previously confirmed final");
       expect(result.html).not.toContain(locale==="zh"?"未列出比赛":"ESPN lists no games");
@@ -130,9 +158,9 @@ describe("separate NBA and supplemental ESPN groups",()=>{
       }
     }
     refresh(render().tree);await settle();
-    const restored=render().html;
-    expect(restored).toContain('data-away="114"');
-    expect(restored).not.toContain(locale==="zh"?"上次确认的终场":"previously confirmed final");
+    const restored=render();
+    checkFinal(restored,114);
+    expect(restored.html).not.toContain(locale==="zh"?"上次确认的终场":"previously confirmed final");
     expect(fetcher).toHaveBeenCalledTimes(5);
   });
 
@@ -557,4 +585,43 @@ describe("separate NBA and supplemental ESPN groups",()=>{
     expect(html).not.toContain("Refresh failed");
     expect(String(fetcher.mock.calls[1][0])).toContain("date="+day+"&tz="+encodeURIComponent(zone));
   });
+});
+
+describe("archive receipts follow the actual displayed score", () => {
+  it.each(["rejected archive", "retained archive", "missing receipt", "duplicate receipt"] as const)(
+    "handles %s without changing the cached ESPN retrieval time or neighboring game", async kind => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-12-15T05:00:00.000Z"));
+      const old = { ...provider(), games: [sameGame("90001"), sameGame("90002", { tipoffUTC: "2026-12-15T04:00:00.000Z" })] };
+      const failed = { ...old, state: "unavailable" as const, games: [] };
+      const changed = { ...newFinal, awayTeam: { ...newFinal.awayTeam, score: 116 } };
+      const archived = kind === "rejected archive" ? { ...newFinal, awayTeam: { ...newFinal.awayTeam, score: 114 } } : newFinal;
+      const receipts = kind === "missing receipt" ? [] : kind === "duplicate receipt" ? [proof, proof] : [proof];
+      fetcher.mockResolvedValueOnce(reply([newFinal], old, true, []))
+        .mockResolvedValueOnce(reply([changed], old, true, []))
+        .mockResolvedValueOnce(reply([archived], failed, true, [otherId], receipts))
+        .mockResolvedValueOnce(reply([changed], failed, true, []))
+        .mockResolvedValueOnce(reply([newFinal], failed, true, [otherId], [proof]));
+      start(); await settle();
+      refresh(render().tree); await settle();
+      for (let index = 0; index < 2; index++) {
+        refresh(render().tree); await settle();
+        const { html, tree } = render();
+        expect(html).toContain('href="/game/' + otherId + '"');
+        expect(html).toContain('data-away="115"');
+        expect(html).toContain(mismatch("90002"));
+        expect(html).toContain(old.retrievedAtUTC);
+        const card = children(tree).find(node => node.type === GameCard);
+        expect(card?.props).toMatchObject({ pendingFinal: { away: 116, home: 109 } });
+        if (kind === "retained archive") expect(html).not.toContain(mismatch("90001"));
+        else expect(html).toContain(mismatch("90001"));
+      }
+      refresh(render().tree); await settle();
+      const recovered = render().html;
+      expect(recovered).not.toContain(mismatch("90001"));
+      expect(recovered).toContain(mismatch("90002"));
+      expect(recovered).toContain(old.retrievedAtUTC);
+      expect(fetcher.mock.calls.filter(([url]) => String(url).startsWith("/api/games"))).toHaveLength(5);
+    },
+  );
 });

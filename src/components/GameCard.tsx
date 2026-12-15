@@ -87,15 +87,18 @@ interface GameCardProps {
   game: ScheduleGame;
   stale?: boolean;
   observedAt?: number;
+  pendingFinal?: { home: number; away: number };
   timeZone?: string;
 }
 
-export default memo(function GameCard({ game, stale = false, observedAt, timeZone }: GameCardProps) {
+export default memo(function GameCard({ game, stale = false, observedAt, timeZone, pendingFinal }: GameCardProps) {
   const { t, locale } = useLocale();
   const isZh = locale === "zh";
   const wasLive = game.gameStatus === 2;
   const isLive = wasLive && !stale;
-  const status = wasLive && stale ? (isZh ? "上次状态：进行中" : "Last known: in progress")
+  const conflict = game.gameStatus === 3 ? pendingFinal : undefined;
+  const status = conflict ? (isZh ? "上次确认的终场 · 暂无法确认更新" : "Previously confirmed final · Update not verified")
+    : wasLive && stale ? (isZh ? "上次状态：进行中" : "Last known: in progress")
     : getGameStatusDisplay(game.gameStatus, game.gameStatusText);
   const isFinal = game.gameStatus === 3;
   const homeWon = isFinal && game.homeTeam.score > game.awayTeam.score;
@@ -275,6 +278,11 @@ export default memo(function GameCard({ game, stale = false, observedAt, timeZon
         </div>
       </div>
 
+      {conflict && <p role="status" className="mt-2 border-t border-border/30 pt-2 text-xs text-text-secondary">
+        {isZh
+          ? `收到的待核比分：客队 ${game.awayTeam.teamTricode} ${conflict.away}，主队 ${game.homeTeam.teamTricode} ${conflict.home}`
+          : `Received score awaiting verification: away ${game.awayTeam.teamTricode} ${conflict.away}, home ${game.homeTeam.teamTricode} ${conflict.home}`}
+      </p>}
       {/* Point differential */}
       {isFinal && (
         <div className="mt-2 pt-2 border-t border-border/30 flex flex-col items-center gap-1">

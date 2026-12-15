@@ -521,3 +521,173 @@ it('offers retry and keeps navigation when providers are unavailable on the firs
   const retry = failed.find(node => node.type === 'button' && node.props.children === en.common.retry)!;
   expect(retry).toBeDefined(); (retry.props.onClick as () => void)(); expect(scores()).toHaveLength(2);
 });
+
+describe("unverified ordinary final changes", () => {
+  const props = { selectedDate: "2026-03-01", timeZone: "America/New_York" };
+  const result = (home: number, away: number) => {
+    const row = game("0022500001", 3);
+    return { ...row, gameStatusText: "Final", homeTeam: { ...row.homeTeam, score: home }, awayTeam: { ...row.awayTeam, score: away } };
+  };
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date("2026-03-02T04:00:00Z")); });
+  async function send(rows: ScheduleGame[], extras = {}) {
+    scores().at(-1)!.reply.resolve(response({ data: rows, ...extras })); await settle();
+    return render(props);
+  }
+  it.each([[105, 100], [109, 108], [105, 110]])("keeps the first complete row and separately flags the proposed %s–%s result", async (home, away) => {
+    const original = result(106, 107);
+    render(props); let view = await send([original]);
+    refresh(view); view = await send([result(home, away)]);
+    expect(cards(view)[0].props.game).toEqual(original);
+    expect(cards(view)[0].props.pendingFinal).toEqual({ home, away });
+    expect(view.filter(node => node.props.href === "/game/0022500001?tz=America%2FNew_York")).toHaveLength(0);
+    refresh(view); view = await send([original]);
+    expect(cards(view)[0].props.pendingFinal).toEqual({ home, away });
+    refresh(view); view = await send([]);
+    expect(cards(view)).toHaveLength(0);
+    refresh(view); view = await send([{ ...original, gameStatus: 2 }]);
+    expect(cards(view)[0].props.pendingFinal).toEqual({ home, away });
+  });
+  it("does not admit an invalid second terminal or use an ambiguous row as a candidate", async () => {
+    const original = result(106, 105); render(props); let view = await send([original]);
+    refresh(view); view = await send([result(105, 105)]);
+    expect(cards(view)[0].props.game).toEqual(original);
+    expect(cards(view)[0].props.pendingFinal).toBeUndefined();
+    refresh(view); view = await send([result(104, 105), result(109, 105)]);
+    expect(cards(view).every(card => !card.props.pendingFinal)).toBe(true);
+  });
+});
+
+describe("terminal conflict isolation", () => {
+  const props = { selectedDate: "2026-03-01", timeZone: "America/New_York" };
+  const first = { ...game("0022500001", 3), gameStatusText: "Final" };
+  const changed = { ...first, homeTeam: { ...first.homeTeam, score: 105 } };
+  const nearby = { ...game("0022500002", 3), gameDateTimeUTC: "2026-03-02T01:00Z", gameStatusText: "Final" };
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date("2026-03-02T04:00:00Z")); });
+  async function send(rows: ScheduleGame[], state: Partial<ComponentProps<typeof GamesList>> = props, extras = {}) {
+    scores().at(-1)!.reply.resolve(response({ data: rows, ...extras })); await settle(); return render(state);
+  }
+  it("preserves known conflicts through failure and retries, keeping another card independently updated", async () => {
+    render(props); let view = await send([first, nearby]);
+    const adjacent = { ...nearby, gameStatus: 1 };
+    refresh(view); view = await send([changed, adjacent]);
+    expect(cards(view).find(c => (c.props.game as ScheduleGame).gameId === first.gameId)?.props.pendingFinal).toEqual({ home: 105, away: 99 });
+    refresh(view); scores().at(-1)!.reply.reject(new Error("fixture")); await settle();
+    view = render(props);
+    expect(cards(view).find(c => (c.props.game as ScheduleGame).gameId === first.gameId)?.props.pendingFinal).toEqual({ home: 105, away: 99 });
+    refresh(view); view = await send([changed, nearby]);
+    expect(cards(view).map(c => c.props.game)).toEqual([first, nearby]);
+  });
+  it.each([{ timeZone: "Asia/Singapore" }, { selectedDate: "2026-03-02" }])("does not import terminal conflicts across scopes %j", async newScope => {
+    render(props); let view = await send([first]); refresh(view); view = await send([changed]);
+    expect(cards(view)[0].props.pendingFinal).toBeDefined();
+    const next = { ...props, ...newScope }; render(next);
+    view = await send([changed], next);
+    expect(cards(view)[0].props.game).toEqual(changed); expect(cards(view)[0].props.pendingFinal).toBeUndefined();
+  });
+  it("preserves an ordinary conflict across a same-score archive and further ordinary replays", async () => {
+    render(props); let view = await send([first]); refresh(view); view = await send([changed]);
+    expect(cards(view)[0].props.pendingFinal).toBeDefined();
+    const archived = { ...first, gameStatusText: "Completed" };
+    refresh(view); view = await send([archived], props, { archivedFinalGameIds: [first.gameId] });
+    expect(cards(view)[0].props.game).toEqual(archived);
+    expect(cards(view)[0].props.pendingFinal).toEqual({ home: 105, away: 99 });
+    refresh(view); view = await send([changed]);
+    expect(cards(view)[0].props.game).toEqual(archived);
+    expect(cards(view)[0].props.pendingFinal).toEqual({ home: 105, away: 99 });
+  });
+  it.each([
+    ["different archived score", 104, "Final"],
+    ["archive repeats the pending score", 105, "Final"],
+    ["invalid archive", 99, "Final"],
+    ["invalid same-score archive", 100, "Scheduled"],
+  ] as const)("does not let %s erase a conflict after the displayed score is archived", async (_case, score, label) => {
+    const original = { ...first, homeTeam: { ...first.homeTeam, score: 100 } };
+    const archived = { ...original, gameStatusText: "Completed" };
+    render(props); let view = await send([original]); refresh(view); view = await send([changed]);
+    refresh(view); view = await send([archived], props, { archivedFinalGameIds: [first.gameId] });
+    expect(cards(view)[0].props.pendingFinal).toEqual({ home: 105, away: 99 });
+    refresh(view); view = await send([{ ...archived, gameStatusText: label, homeTeam: { ...archived.homeTeam, score } }], props,
+      { archivedFinalGameIds: [first.gameId] });
+    expect(cards(view)[0].props.game).toEqual(archived);
+    expect(cards(view)[0].props.pendingFinal).toEqual({ home: 105, away: 99 });
+    for (const ordinary of [changed, original, { ...changed, homeTeam: { ...changed.homeTeam, score: 103 } }]) {
+      refresh(view); view = await send([ordinary]);
+      expect(cards(view)[0].props.game).toEqual(archived);
+      expect(cards(view)[0].props.pendingFinal).toEqual({ home: ordinary.homeTeam.score === 103 ? 103 : 105, away: 99 });
+    }
+  });
+  it.each(["date-failure", "date-cancel", "device-zone"])("waits instead of displaying an old unlabelled snapshot (%s)", async mode => {
+    const state = mode === "device-zone" ? { ...props, timeZone: undefined } : props;
+    render(state); let view = await send([first], state); refresh(view); view = await send([changed], state);
+    expect(cards(view)[0].props.pendingFinal).toBeDefined();
+    if (mode === "device-zone") {
+      runtime.localTz.mockReturnValueOnce("America/Los_Angeles");
+      refresh(view);
+    } else {
+      render({ ...props, selectedDate: "2026-03-02" });
+      if (mode === "date-failure") {
+        scores().at(-1)!.reply.reject(new Error("fixture")); await settle();
+      }
+      expect(cards(render(state))).toHaveLength(0);
+    }
+    expect(cards(render(state))).toHaveLength(0);
+    view = await send([changed], state);
+    expect(cards(view)[0].props.game).toEqual(changed);
+    expect(cards(view)[0].props.pendingFinal).toBeUndefined();
+  });
+  it("does not carry conflict history through an aborted date detour", async () => {
+    render(props); let view = await send([first]); refresh(view); view = await send([changed]);
+    expect(cards(view)[0].props.pendingFinal).toBeDefined();
+    render({ ...props, selectedDate: "2026-03-02" });
+    const departed = scores().at(-1)!;
+    render(props);
+    expect(departed.signal.aborted).toBe(true);
+    view = await send([changed]);
+    expect(cards(view)[0].props.game).toEqual(changed);
+    expect(cards(view)[0].props.pendingFinal).toBeUndefined();
+  });
+  it("does not transfer a confirmed score to different teams sharing the same ID", async () => {
+    render(props); let view = await send([first]); refresh(view); view = await send([changed]);
+    const other = { ...changed, awayTeam: { ...changed.awayTeam, teamId: 1610612752, teamTricode: "NYK" } };
+    refresh(view); view = await send([other]);
+    expect(cards(view)[0].props.game).toEqual(other); expect(cards(view)[0].props.pendingFinal).toBeUndefined();
+  });
+  it.each([false, true])("leaves pre-existing archive precedence unchanged (archive first=%s)", async archiveFirst => {
+    render(props); let view = await send([first], props, { archivedFinalGameIds: archiveFirst ? [first.gameId] : [] });
+    refresh(view);
+    view = await send([changed], props, { archivedFinalGameIds: archiveFirst ? [] : [changed.gameId] });
+    expect(cards(view)[0].props.game).toEqual(archiveFirst ? changed : first);
+    expect(cards(view)[0].props.pendingFinal).toBeUndefined();
+  });
+});
+
+it.each([false, true])("keeps the active featured link's identity when an unverified final removes it (another game=%s)", async hasAlternate => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-03-02T04:00:00Z"));
+  const props = { selectedDate: "2026-03-01", timeZone: "America/New_York" };
+  const first = { ...game("0022500001", 3), gameStatusText: "Final" };
+  const other = { ...first, gameId: "0022500002", gameDateTimeUTC: "2026-03-02T01:00Z",
+    homeTeam: { ...first.homeTeam, score: 110 } };
+  const updated = { ...first, homeTeam: { ...first.homeTeam } };
+  const disputed = { ...first, homeTeam: { ...first.homeTeam, score: 105 } };
+  const featured = (view: ReturnType<typeof render>) => view.find(node => String(node.props.className).includes("glass-tile-featured") && node.props.href);
+  async function send(row: ScheduleGame) {
+    scores().at(-1)!.reply.resolve(response({ data: hasAlternate ? [row, other] : [row] }));
+    await settle();
+    return render(props);
+  }
+  render(props); let view = await send(first);
+  const initial = featured(view)!;
+  expect(initial.props.href).toBe("/game/0022500001?tz=America%2FNew_York");
+  refresh(view); view = await send(updated);
+  expect(featured(view)?.key).toBe(initial.key);
+  refresh(view); view = await send(disputed);
+  expect(cards(view).some(card => (card.props.game as ScheduleGame).gameId === first.gameId)).toBe(true);
+  const replacement = featured(view);
+  if (!hasAlternate) expect(replacement).toBeUndefined();
+  else {
+    expect(replacement?.props.href).toBe("/game/0022500002?tz=America%2FNew_York");
+    // React must unmount, not retarget, a focused link whose game changes.
+    expect(replacement?.key).not.toBe(initial.key);
+  }
+});
