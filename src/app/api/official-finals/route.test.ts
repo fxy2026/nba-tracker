@@ -44,8 +44,7 @@ function dayHtml(key = date, cards: unknown[] = [finalsCard()]) {
   return schema({ hasError: false, selectedDate: key, unrelated: "NOT_FOR_WIRE",
     gameCardFeed: { modules: [{ cards: cards.map(cardData => ({ cardData })) }] } });
 }
-function boxHtml() {
-  const homeTeam = side(true), awayTeam = side(false);
+function boxHtml(homeTeam = side(true), awayTeam = side(false)) {
   return schema({ game: {
     gameId, gameCode: "20261214/MEMDET", gameStatus: 3, gameStatusText: "Final",
     gameEt: "2026-12-14T20:30:00Z", gameTimeUTC: "2026-12-15T01:30:00.000Z", period: 4,
@@ -85,6 +84,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  vi.doUnmock("@/lib/official-player-registry");
 });
 
 describe("official finals GET through the reviewed transport and parsers", () => {
@@ -308,5 +308,101 @@ describe("official finals GET through the reviewed transport and parsers", () =>
     await vi.advanceTimersByTimeAsync(15_000);
     await checked(await GET(request()), 200);
     expect(read).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("optional player profile identity in a verified game box", () => {
+  const gameWithNames = () => {
+    const home = side(true), away = side(false);
+    Object.assign(home.players[0], { firstName: "Élodie", familyName: "Example" });
+    Object.assign(home.players[1], { firstName: "Élodie", familyName: "Example" });
+    return { home, away };
+  };
+  function serveBox(html: string) {
+    const read = vi.fn(async (url: string) => source(url, url === officialDay ? dayHtml() : html));
+    vi.stubGlobal("fetch", read);
+    return read;
+  }
+
+  it("binds exact ID and original name, even for namesakes, without touching checked rows", async () => {
+    const { home, away } = gameWithNames();
+    const load = vi.fn(() => ({
+      OFFICIAL_PLAYER_IDENTITIES: [
+        { id: 990000, name: "Elodie Example" },
+        { id: 990001, name: "Élodie Example" },
+        { id: 990002, name: "Someone Else", aliases: ["Synthetic Player 2"] },
+        { id: 990003, name: "Synthetic Player 3" },
+        { id: 990003, name: "Synthetic Player 3" },
+        { id: 990004, name: "" },
+        { id: 17, name: "Synthetic Player 0" },
+      ],
+    }));
+    vi.doMock("@/lib/official-player-registry", load);
+    const read = serveBox(boxHtml(home, away));
+    const { GET } = await import("./route");
+    expect(load).not.toHaveBeenCalled();
+    const view = await checked(await GET(gameRequest()), 200);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(view.box.playerProfileHints).toEqual([0, 1].map(i => ({
+      nbaGameId: gameId, personId: 990000 + i, firstName: "Élodie", familyName: "Example",
+    })));
+    expect(view.box.game.home.players).toHaveLength(5);
+    expect(view.box.game.away.players).toHaveLength(5);
+    expect(view.box.game.home.players.map((row: { statistics: { points: number } }) => row.statistics.points)).toEqual([20, 20, 20, 20, 20]);
+    expect(view.box.game.home.players[2]).toMatchObject({ firstName: "Synthetic", familyName: "Player 2" });
+    expect(read.mock.calls.map(([url]) => url)).toEqual([officialDay, officialBox]);
+  });
+
+  it("uses the checked-in NBA identity, not a real roster read or a name-only guess", async () => {
+    const { home, away } = gameWithNames();
+    Object.assign(home.players[0], { personId: 201939, firstName: "Stephen", familyName: "Curry" });
+    Object.assign(away.players[0], { firstName: "Stephen", familyName: "Curry" });
+    const read = serveBox(boxHtml(home, away));
+    const { GET } = await import("./route");
+    const view = await checked(await GET(gameRequest()), 200);
+    expect(view.box.playerProfileHints).toEqual([
+      { nbaGameId: gameId, personId: 201939, firstName: "Stephen", familyName: "Curry" },
+    ]);
+    expect(view.box.game.away.players[0]).toMatchObject({ personId: 980000, firstName: "Stephen", familyName: "Curry" });
+    expect(read.mock.calls.map(([url]) => url)).toEqual([officialDay, officialBox]);
+  });
+
+  it("returns the same legacy reply when the local module fails", async () => {
+    const { home, away } = gameWithNames();
+    const read = serveBox(boxHtml(home, away));
+    const load = vi.fn(() => { throw new Error("fixture local module failure"); });
+    vi.doMock("@/lib/official-player-registry", load);
+    const { GET } = await import("./route");
+    const view = await checked(await GET(gameRequest()), 200);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(view.box).not.toHaveProperty("playerProfileHints");
+    expect(view.box.game.home.players).toHaveLength(5);
+    expect(view.box.game.away.players).toHaveLength(5);
+    expect(read.mock.calls.map(([url]) => url)).toEqual([officialDay, officialBox]);
+  });
+
+  it.each(["missing name", "duplicate personId across both sides"])("never loads local identity for a parser-rejected box: %s", async reason => {
+    const { home, away } = gameWithNames();
+    if (reason === "missing name") home.players[0].firstName = "";
+    else away.players[0].personId = home.players[0].personId;
+    serveBox(boxHtml(home, away));
+    const load = vi.fn(() => ({ OFFICIAL_PLAYER_IDENTITIES: [] }));
+    vi.doMock("@/lib/official-player-registry", load);
+    const { GET } = await import("./route");
+    expect(await checked(await GET(gameRequest()), 200)).toMatchObject({ kind: "game", box: { status: "unavailable" } });
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  it("never starts identity for the day list, an unknown game, or another HTTP method", async () => {
+    const read = normalFetch();
+    const load = vi.fn(() => ({ OFFICIAL_PLAYER_IDENTITIES: [] }));
+    vi.doMock("@/lib/official-player-registry", load);
+    const { GET, HEAD } = await import("./route");
+    expect(await checked(await GET(request()), 200)).toMatchObject({ kind: "day" });
+    await checked(await GET(request(`date=${date}&gameId=0022600421`)), 404);
+    expect(HEAD().status).toBe(405);
+    await checked(await GET(request("date=invalid")), 400);
+    expect(load).not.toHaveBeenCalled();
+    expect(read.mock.calls.map(([url]) => url)).toEqual([officialDay]);
   });
 });

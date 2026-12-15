@@ -1,8 +1,14 @@
+import type { ComponentProps } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { OfficialFinalsDayView, OfficialFinalsGameView } from "@/lib/official-finals-view";
 import type { NbaPublicFinal } from "@/lib/nba-public-finals";
 import type { NbaPublicBoxPlayer } from "@/lib/nba-public-box";
+// Keep Next's real anchor rendering while exposing the non-DOM prefetch flag.
+vi.mock("next/link", async original => {
+  const { default: Link } = await original<typeof import("next/link")>();
+  return { default: (props: ComponentProps<typeof Link>) => <Link {...props} data-prefetch={String(props.prefetch)} /> };
+});
 import { officialBox, officialDay } from "./OfficialFinalsRows";
 
 const zone = "Asia/Singapore", date = "2026-12-14";
@@ -246,4 +252,90 @@ it("keeps exact overtime unmarked and does not apply the regulation-only mark to
   expect(html).not.toContain("published team total");
   const overtimeMarked = { ...overtimeBox, minutesDiscrepancy: reportedMinutes("away").box.game.minutesDiscrepancy };
   expect(officialBox({ ...view, box: { ...view.box, game: overtimeMarked } }, final, zone, false)).toBeNull();
+});
+
+const profileHint = (row: NbaPublicBoxPlayer) => ({
+  nbaGameId: game.nbaGameId, personId: row.personId, firstName: row.firstName, familyName: row.familyName,
+});
+function addHints<T extends { box: object }>(body: T, hints: unknown) {
+  return { ...body, box: { ...body.box, playerProfileHints: hints } };
+}
+const hrefs = (html: string) => html.match(/href="\/player\/[^"]+"/g) ?? [];
+const numericCells = (html: string) => html.match(/<td\b[^>]*>[^<]*<\/td>/g) ?? [];
+
+it.each([true, false])("links exact row identities without changing names, row headers or original statistics (zh=%s)", zh => {
+  const body = reportedMinutes("away");
+  const [one, two] = body.box.game.away.players, [other] = body.box.game.home.players;
+  one.firstName = two.firstName = other.firstName = "同名";
+  one.familyName = two.familyName = other.familyName = "LongUnbrokenOriginalName".repeat(4);
+  const before = renderToStaticMarkup(officialBox(body, game, zone, zh));
+  const withLinks = renderToStaticMarkup(officialBox(addHints(body, [profileHint(other), profileHint(two)]), game, zone, zh));
+  expect(hrefs(withLinks)).toEqual(['href="/player/2"', 'href="/player/11"']);
+  expect(withLinks.match(/scope="row"/g)).toHaveLength(12);
+  const labels = withLinks.match(/<th scope="row"[^>]*>[\s\S]*?<\/th>/g) ?? [];
+  expect(labels[0]).toContain(`>${one.firstName} ${one.familyName}</th>`);
+  expect(labels[0]).not.toContain("<a ");
+  expect(labels[0]).toContain("py-2");
+  for (const [index, row] of [[1, two], [6, other]] as const) {
+    expect(labels[index]).toContain(`href="/player/${row.personId}"`);
+    expect(labels[index]).toContain(`${row.firstName} ${row.familyName}`);
+    expect(labels[index]).toContain("data-prefetch=\"false\"");
+    expect(labels[index]).toContain("min-h-[44px]");
+    // Let the link supply its 44px target without padding the row twice.
+    expect(labels[index]).toContain("py-0");
+    expect(labels[index]).toContain("min-w-0");
+    expect(labels[index]).toContain("overflow-wrap:anywhere");
+    expect(labels[index]).toContain("scroll-mt-");
+    expect(labels[index]).not.toMatch(/target=|tabindex=/i);
+  }
+  expect(numericCells(withLinks)).toEqual(numericCells(before));
+  expect(withLinks).toContain(zh ? "球员上场时间合计 240:01" : "player minutes total 240:01");
+  expect(withLinks).toContain(body.box.source.url);
+});
+
+const invalidHints: [string, (row: ReturnType<typeof profileHint>) => unknown[]][] = [
+  ["absent row hint", () => []],
+  ["wrong match", row => [{ ...row, nbaGameId: "0022699989" }]],
+  ["wrong first name", row => [{ ...row, firstName: "Different" }]],
+  ["wrong family name", row => [{ ...row, familyName: "Different" }]],
+  ["same normalized but not original name", row => [{ ...row, firstName: row.firstName.toUpperCase() }]],
+  ["string ID", row => [{ ...row, personId: String(row.personId) }]],
+  ["zero ID", row => [{ ...row, personId: 0 }]],
+  ["negative ID", row => [{ ...row, personId: -1 }]],
+  ["fractional ID", row => [{ ...row, personId: 1.25 }]],
+  ["unsafe ID", row => [{ ...row, personId: Number.MAX_SAFE_INTEGER + 1 }]],
+  ["path-like ID", row => [{ ...row, personId: "1/other" }]],
+  ["duplicate exact hints", row => [row, { ...row }]],
+  ["duplicate conflicting name", row => [row, { ...row, familyName: "Unknown" }]],
+  ["duplicate conflicting game", row => [{ ...row, nbaGameId: "0022699989" }, row]],
+  ["duplicate otherwise malformed hint", row => [row, { personId: row.personId }]],
+  ["missing exact name fields", row => [{ personId: row.personId, nbaGameId: row.nbaGameId }]],
+  ["nonstring original names", row => [{ ...row, firstName: null }]],
+  ["extra field including same-site target", row => [{ ...row, href: "/player/999" }]],
+  ["extra remote navigation field", row => [{ ...row, url: "https://example.invalid/another-player" }]],
+  ["extra nested link field", row => [{ ...row, meta: { link: "/player/1000" } }]],
+  ["non-object records", () => [null, false, 1, [], "malformed"]],
+];
+it.each(invalidHints)("keeps an unverified name as text without disturbing the table or another verified row: %s", (_name, invalid) => {
+  const body = fixture();
+  const target = profileHint(body.box.game.away.players[0]);
+  const other = profileHint(body.box.game.home.players[0]);
+  const html = renderToStaticMarkup(officialBox(addHints(body, [...invalid(target), other]), game, zone, false));
+  expect(hrefs(html)).toEqual(['href="/player/11"']);
+  expect(html).toContain(">Example Player1</th>");
+  expect(html.match(/scope="row"/g)).toHaveLength(10);
+  expect(numericCells(html)).toEqual(numericCells(renderToStaticMarkup(officialBox(body, game, zone, false))));
+  expect(html).not.toContain("example.invalid");
+});
+
+it.each([null, "malformed", {}, Array(61).fill(null)])("keeps legacy markup when the hint collection is not a bounded array of hints", hints => {
+  const body = fixture();
+  expect(renderToStaticMarkup(officialBox(addHints(body, hints), game, zone, false)))
+    .toBe(renderToStaticMarkup(officialBox(body, game, zone, false)));
+});
+
+it.each(conflicts)("cannot use a valid-looking hint to bypass original box or source validation: %s", (_name, edit) => {
+  const body = fixture(), hint = profileHint(body.box.game.away.players[0]);
+  edit(body);
+  expect(officialBox(addHints(body, [hint]), game, zone, false)).toBeNull();
 });
