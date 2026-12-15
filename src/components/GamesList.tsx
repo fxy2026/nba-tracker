@@ -9,7 +9,7 @@ import { isPlayoff } from "@/lib/games";
 import { hasRecentLiveGame } from "@/lib/live-game-relevance";
 import { createLatestRequestGate } from "@/lib/latest-request";
 import { offsetCalendarDate } from "@/lib/calendar-date";
-import { homeDateUrl } from "@/lib/date-navigation";
+import { gameDetailUrl, homeDateUrl } from "@/lib/date-navigation";
 import { localTz } from "@/lib/timezone";
 import type { ScheduleNavigation } from "@/lib/schedule-navigation";
 import { PlannedFixtureSection } from "./PlannedFixtures";
@@ -644,7 +644,8 @@ export default function GamesList({ selectedDate, initialGames, initialLiveObser
       {/* ─── Game of the Day featured tile ─────────────────── */}
       {gameOfTheDay && (
         <Link
-          href={`/game/${gameOfTheDay.gameId}`}
+          href={gameDetailUrl(gameOfTheDay.gameId, timeZone)}
+          prefetch={timeZone ? false : undefined}
           className="glass-tile glass-tile-featured block mt-5 cursor-pointer relative overflow-hidden group"
         >
           {/* Decorative watermark logos — 160×160 (down from 280×280) keeps
@@ -751,7 +752,7 @@ export default function GamesList({ selectedDate, initialGames, initialLiveObser
                 </div>,
                 ...rows.map(game => {
                   const observedAt = tracking ? observations[game.gameId]?.observedAt : undefined;
-                  return <GameCard key={scoreIdentity(game) ?? game.gameId} game={game} stale={tracking ? stale : undefined}
+                  return <GameCard key={scoreIdentity(game) ?? game.gameId} game={game} timeZone={timeZone} stale={tracking ? stale : undefined}
                     observedAt={clock && observedAt !== undefined && observedAt <= clock.now ? observedAt : undefined} />;
                 }),
               ];

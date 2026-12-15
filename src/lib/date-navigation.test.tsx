@@ -1,7 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {expect,it}from'vitest';
-import {explicitTimeZone,homeDateUrl,calendarSeason,monthDateKeys}from'./date-navigation';
+import {explicitTimeZone,homeDateUrl,calendarSeason,monthDateKeys,gameDayInZone}from'./date-navigation';
 import {dateInTz}from'./timezone';
 import {buildScheduleHeatmap}from'./schedule-heatmap';
 import {normalizeCalendarMonth}from'./calendar-month';
@@ -32,3 +32,19 @@ it('bad dates and conditional TBD games cannot fabricate heatmap counts',()=>{
 it('calendar payload belongs to the requested month and has truthful counts',()=>{
  expect(normalizeCalendarMonth({data:[]},'2026-03')).toEqual([]);expect(normalizeCalendarMonth({data:[{date:'2026-04-01',gameCount:0,games:[]}]},'2026-03')).toBeNull();expect(normalizeCalendarMonth({data:[{date:'2026-03-01',gameCount:2,games:[]}]},'2026-03')).toBeNull();expect(normalizeCalendarMonth(null,'2026-03')).toBeNull();
 });
+
+it.each([
+  ['2026-03-08T04:30:00Z', '2026-03-07'],
+  ['2026-03-09T04:30:00Z', '2026-03-09'],
+  ['2026-11-01T04:30:00Z', '2026-11-01'],
+  ['2026-11-02T04:30:00Z', '2026-11-01'],
+  ['2026-06-14T08:30:00+08:00', '2026-06-13'],
+])('converts game tipoff %s to New York calendar day %s', (tipoff, date) => {
+  expect(gameDayInZone(tipoff, 'America/New_York')).toBe(date);
+});
+
+it.each(['', '2026-06-14', '2026-06-14T00:30:00', '2026-02-30T00:30:00Z', '2026-06-14T24:00:00Z'])(
+  'does not guess a calendar day from invalid or unzoned tipoff %j', tipoff => {
+    expect(gameDayInZone(tipoff, 'Asia/Singapore')).toBeUndefined();
+  },
+);

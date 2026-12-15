@@ -18,6 +18,15 @@ it("the actual legacy game page permanently redirects before requesting any game
   expect(mocks.box).not.toHaveBeenCalled();
   expect(mocks.schedule).not.toHaveBeenCalled();
 });
+it("preserves an explicitly chosen zone when redirecting a game alias", async () => {
+  const { default: Page } = await import("@/app/game/[id]/page");
+  await expect(Page({
+    params: Promise.resolve({ id: "9401869400" }),
+    searchParams: Promise.resolve({ tz: "Asia/Singapore" }),
+  })).rejects.toThrow("permanent:/game/0042500173?tz=Asia%2FSingapore");
+  expect(mocks.box).not.toHaveBeenCalled();
+  expect(mocks.schedule).not.toHaveBeenCalled();
+});
 it("metadata resolves the alias to the canonical playoff ID and source", async () => {
   const { generateMetadata } = await import("@/app/game/[id]/page");
   const metadata = await generateMetadata({ params: Promise.resolve({ id: "9401869400" }) });
