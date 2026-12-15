@@ -12,6 +12,15 @@ import { canSearchPlayers, isPlayerSearchResult, playerNameMatch } from "@/lib/p
 import { positionSelectPopup, type SelectPopupPosition } from "./ui/select-behavior";
 import styles from "./player-search.module.css";
 
+type ErrorPressKind = "outside" | "retry";
+type ErrorPress = { kind: ErrorPressKind; target: Node; pointerId: number; multiTouch: boolean };
+
+function finishPress(ref: { current: ErrorPress | null }, setHeld: (value: ErrorPressKind | null) => void) {
+  if (!ref.current) return;
+  ref.current = null;
+  setHeld(null);
+}
+
 const SEARCH_HISTORY_KEY = "nba-search-history";
 const MAX_HISTORY = 5;
 
@@ -53,20 +62,34 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
   const [error, setError] = useState(false);
   const [retry, setRetry] = useState(0);
   const [popupPosition, setPopupPosition] = useState<SelectPopupPosition | null>(null);
+  const [heldErrorPress, setHeldErrorPress] = useState<ErrorPressKind | null>(null);
   const id = useId();
   const listId = `${id}-players`;
   const inputRef = useRef<HTMLInputElement>(null);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
+  const errorPanelRef = useRef<HTMLDivElement>(null);
+  const retryButtonRef = useRef<HTMLButtonElement>(null);
+  const errorPressRef = useRef<ErrorPress | null>(null);
   const requestRef = useRef<AbortController | null>(null);
+  const retryInProgress = useRef(false);
   // Dismissing while a request is pending must not let its result reopen the menu.
   const allowOpen = useRef(Boolean(initialQuery));
   const limit = variant === "home" ? 8 : 30;
-  const popupOpen = (showDropdown && canSearchPlayers(query)) || (focused && !showDropdown && !canSearchPlayers(query));
+  const validQuery = canSearchPlayers(query);
+  const resultMenu = showDropdown && validQuery;
+  const helpMenu = focused && !showDropdown && !validQuery;
+  const showErrorPanel = resultMenu && (error || heldErrorPress !== null);
+  const settledErrorPanel = showErrorPanel && !error;
+  const hiddenErrorSpace = settledErrorPanel && heldErrorPress === "outside";
+  const showRetry = resultMenu && error && !loading && heldErrorPress !== "retry";
+  const popupOpen = (resultMenu && !showErrorPanel) || helpMenu;
 
   useEffect(() => {
     requestRef.current?.abort();
+    finishPress(errorPressRef, setHeldErrorPress);
+    retryInProgress.current = false;
     allowOpen.current = Boolean(initialQuery);
     // eslint-disable-next-line react-hooks/set-state-in-effect -- adopt a newly committed URL query, preserving unrelated typing drafts
     setQuery(initialQuery);
@@ -78,7 +101,9 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
   }, [initialQuery]);
 
   function changeQuery(next: string) {
+    finishPress(errorPressRef, setHeldErrorPress);
     requestRef.current?.abort();
+    retryInProgress.current = false;
     allowOpen.current = true;
     setQuery(next.slice(0, 100));
     setResults([]);
@@ -88,6 +113,7 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
     setError(false);
   }
   function dismiss() {
+    finishPress(errorPressRef, setHeldErrorPress);
     allowOpen.current = false;
     setShowDropdown(false);
     setSelectedIndex(-1);
@@ -100,19 +126,104 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
   }, []);
 
   useEffect(() => {
-    function outside(event: Event) {
-      if (wrapperRef.current && !wrapperRef.current.contains(event.target as Node) && !popupRef.current?.contains(event.target as Node)) {
-        allowOpen.current = false;
-        setShowDropdown(false);
-        setSelectedIndex(-1);
-        setFocused(false);
-      }
+    const outside = (target: Node | null) =>
+      target && wrapperRef.current && !wrapperRef.current.contains(target) && !popupRef.current?.contains(target);
+    function dismissOutside() {
+      allowOpen.current = false;
+      setShowDropdown(false);
+      setSelectedIndex(-1);
+      setFocused(false);
     }
-    document.addEventListener("pointerdown", outside, true);
-    document.addEventListener("focusin", outside, true);
+    function endErrorPress() {
+      if (!errorPressRef.current) return;
+      finishPress(errorPressRef, setHeldErrorPress);
+      if (document.activeElement && outside(document.activeElement)) dismissOutside();
+    }
+    function pointerDown(event: PointerEvent) {
+      if (event.isPrimary === false) return;
+      const target = event.target as Node | null;
+      const pressedRetry = retryButtonRef.current?.contains(target) &&
+        (retryInProgress.current || errorPressRef.current?.kind === "retry");
+      finishPress(errorPressRef, setHeldErrorPress);
+      const pressedOutside = outside(target);
+      if (target && event.button === 0 && errorPanelRef.current && (pressedRetry || pressedOutside)) {
+        // Keep the old hit target through a retry response, whether it is
+        // the inert retry button itself or a control after the error panel.
+        const control = (target as Element).closest?.('a[href], button, input, label, select, textarea, summary, [role="button"], [role="link"]');
+        if (!control?.matches(":disabled")) {
+          const kind = pressedRetry ? "retry" : "outside";
+          errorPressRef.current = { kind, target: control ?? target, pointerId: event.pointerId, multiTouch: false };
+          setHeldErrorPress(kind);
+          return;
+        }
+      }
+      if (pressedOutside) dismissOutside();
+    }
+    function focusIn(event: FocusEvent) {
+      const target = event.target as Node | null;
+      if (!outside(target)) return;
+      const press = errorPressRef.current;
+      if (press && (target === press.target || target?.contains(press.target))) return;
+      finishPress(errorPressRef, setHeldErrorPress);
+      dismissOutside();
+    }
+    function click(event: MouseEvent) {
+      const target = event.target as Node | null;
+      const press = errorPressRef.current;
+      // The request may fail and enable retry again after this press began.
+      if (press?.kind === "retry" && (target === press.target || press.target.contains(target))) event.preventDefault();
+      const dismiss = errorPanelRef.current && outside(target);
+      finishPress(errorPressRef, setHeldErrorPress);
+      if (dismiss) dismissOutside();
+    }
+    function pointerUp(event: PointerEvent) {
+      const press = errorPressRef.current;
+      if (press?.pointerId !== event.pointerId || press.multiTouch) return;
+      // Touch captures the pointer even when released away from its target.
+      // Use the actual hit rather than waiting for a click that won't follow.
+      const hit = document.elementFromPoint(event.clientX, event.clientY);
+      if (!hit || (hit !== press.target && !press.target.contains(hit))) endErrorPress();
+    }
+    function pointerCancel(event: PointerEvent) {
+      const press = errorPressRef.current;
+      if (press?.pointerId === event.pointerId && !press.multiTouch) endErrorPress();
+    }
+    function touchStart(event: TouchEvent) {
+      if (errorPressRef.current && event.touches.length > 1) errorPressRef.current.multiTouch = true;
+    }
+    function touchFinish(event: TouchEvent) {
+      // A multi-touch gesture can end without a compatibility click.
+      if (errorPressRef.current?.multiTouch && event.touches.length === 0) endErrorPress();
+    }
+    function visibilityChange() {
+      if (document.hidden) endErrorPress();
+    }
+    document.addEventListener("pointerdown", pointerDown, true);
+    document.addEventListener("pointerup", pointerUp, true);
+    document.addEventListener("focusin", focusIn, true);
+    document.addEventListener("click", click, true);
+    document.addEventListener("pointercancel", pointerCancel, true);
+    document.addEventListener("touchstart", touchStart, { capture: true, passive: true });
+    document.addEventListener("touchend", touchFinish, { capture: true, passive: true });
+    document.addEventListener("touchcancel", touchFinish, { capture: true, passive: true });
+    document.addEventListener("keydown", endErrorPress, true);
+    document.addEventListener("contextmenu", endErrorPress, true);
+    document.addEventListener("dragstart", endErrorPress, true);
+    document.addEventListener("visibilitychange", visibilityChange);
     return () => {
-      document.removeEventListener("pointerdown", outside, true);
-      document.removeEventListener("focusin", outside, true);
+      errorPressRef.current = null;
+      document.removeEventListener("pointerdown", pointerDown, true);
+      document.removeEventListener("pointerup", pointerUp, true);
+      document.removeEventListener("focusin", focusIn, true);
+      document.removeEventListener("click", click, true);
+      document.removeEventListener("pointercancel", pointerCancel, true);
+      document.removeEventListener("touchstart", touchStart, true);
+      document.removeEventListener("touchend", touchFinish, true);
+      document.removeEventListener("touchcancel", touchFinish, true);
+      document.removeEventListener("keydown", endErrorPress, true);
+      document.removeEventListener("contextmenu", endErrorPress, true);
+      document.removeEventListener("dragstart", endErrorPress, true);
+      document.removeEventListener("visibilitychange", visibilityChange);
     };
   }, []);
 
@@ -159,10 +270,35 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
     dismiss();
     router.push(`/player/${player.id}`);
   }
+  function retrySearch() {
+    if (!showRetry || retryInProgress.current) return;
+    retryInProgress.current = true;
+    allowOpen.current = true;
+    // Restore input focus before disabling this button, so the next arrow key works.
+    inputRef.current?.focus();
+    // Keep the same button in place during the retry so a second tap cannot
+    // land on another control that would move up as the error panel closes.
+    setLoading(true);
+    setRetry(value => value + 1);
+  }
+  function handleErrorControlKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    if (event.key !== "Escape" || !showRetry) return;
+    event.preventDefault();
+    inputRef.current?.focus();
+    dismiss();
+  }
   function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
     if (event.nativeEvent?.isComposing || event.keyCode === 229 || event.nativeEvent?.keyCode === 229) return;
     if (event.key === "Escape") { event.preventDefault(); dismiss(); return; }
-    if (event.key === "Tab") { dismiss(); return; }
+    if (event.key === "Tab") {
+      if (!showRetry || event.shiftKey) dismiss();
+      return;
+    }
+    if (event.key === "Enter" && (showRetry || retryInProgress.current || event.repeat)) {
+      event.preventDefault();
+      if (!event.repeat) retrySearch();
+      return;
+    }
     if ((event.key === "ArrowDown" || event.key === "ArrowUp") && results.length > 0) {
       event.preventDefault();
       allowOpen.current = true;
@@ -185,11 +321,12 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
     const debounce = setTimeout(async () => {
       if (controller.signal.aborted) return;
       setLoading(true);
-      setError(false);
+      if (!retryInProgress.current) setError(false);
       setShowDropdown(allowOpen.current);
       deadline = setTimeout(() => {
         controller.abort();
         if (requestRef.current === controller) {
+          retryInProgress.current = false;
           setLoading(false);
           setError(true);
           setShowDropdown(allowOpen.current);
@@ -208,6 +345,7 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
           unique.add(row.id);
           return true;
         }).slice(0, limit);
+        setError(false);
         setResults(rows);
         setSelectedIndex(-1);
         setShowDropdown(allowOpen.current);
@@ -222,7 +360,10 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
         }
       } finally {
         clearTimeout(deadline);
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted) {
+          retryInProgress.current = false;
+          setLoading(false);
+        }
       }
     }, 250);
     return () => {
@@ -232,16 +373,17 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
     };
   }, [query, initialQuery, limit, retry]);
 
-  const resultMenu = showDropdown && canSearchPlayers(query);
-  const helpMenu = focused && !showDropdown && !canSearchPlayers(query);
-  const hasResults = resultMenu && !loading && !error && results.length > 0;
-  const status = loading ? (isZh ? "正在搜索…" : "Searching…") : error ? (isZh ? "搜索暂时不可用" : "Search is temporarily unavailable") : `${results.length} ${isZh ? "位球员" : results.length === 1 ? "player" : "players"}`;
+  const hasResults = resultMenu && !showErrorPanel && !loading && results.length > 0;
+  const errorLabel = isZh ? "搜索暂时不可用" : "Search is temporarily unavailable";
+  const status = loading ? (isZh ? "正在搜索…" : "Searching…") : error ? errorLabel : `${results.length} ${isZh ? "位球员" : results.length === 1 ? "player" : "players"}`;
 
   return (
     <div ref={wrapperRef} className={`${styles.root} ${variant === "home" ? styles.home : ""}`} data-player-search={variant}>
       <form role="search" aria-label={isZh ? "球员搜索" : "Player search"} onSubmit={(event) => {
         event.preventDefault();
-        if (canSearchPlayers(query)) { dismiss(); router.push(`/search?q=${encodeURIComponent(query.trim())}`); }
+        if (retryInProgress.current) return;
+        if (showRetry) { retrySearch(); return; }
+        if (validQuery) { dismiss(); router.push(`/search?q=${encodeURIComponent(query.trim())}`); }
       }}>
         <div className={styles.field}>
           <Search size={20} aria-hidden="true" className={styles.icon} />
@@ -256,18 +398,34 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
             aria-activedescendant={hasResults && selectedIndex >= 0 ? `${listId}-${results[selectedIndex]?.id}` : undefined}
             aria-describedby={`${id}-hint`} className={styles.input} autoFocus={autoFocus}
           />
-          {query && <button type="button" aria-label={isZh ? "清空搜索" : "Clear search"} onClick={() => { changeQuery(""); inputRef.current?.focus(); }} className={styles.clear}><X size={17} aria-hidden="true" /></button>}
+          {query && <button type="button" aria-label={isZh ? "清空搜索" : "Clear search"} onClick={() => { changeQuery(""); inputRef.current?.focus(); }} onKeyDown={handleErrorControlKeyDown} className={styles.clear}><X size={17} aria-hidden="true" /></button>}
         </div>
       </form>
       <span id={`${id}-hint`} className="sr-only">{isZh ? "支持中英文姓名、昵称和 NBA ID。使用上下方向键选择，回车打开，Esc 关闭。" : "Search names, known aliases or NBA IDs. Use arrow keys to choose, Enter to open, Escape to close."}</span>
-      <span className="sr-only" aria-live="polite">{resultMenu ? status : ""}</span>
+      <span className="sr-only" aria-live="polite">{resultMenu && !settledErrorPanel ? status : ""}{showRetry && (isZh ? "。使用 Tab 移至重试，或按回车重试。" : ". Use Tab to reach Try again, or press Enter to retry.")}</span>
+      {/* Keep the error action in the field's native tab order, not at the end of the body. */}
+      {showErrorPanel && <div ref={errorPanelRef} className={`${styles.hint} ${styles.error}${hiddenErrorSpace ? ` ${styles.errorFootprint}` : ""}`} aria-busy={loading} aria-hidden={hiddenErrorSpace || undefined}>
+        <strong>{errorLabel}</strong>
+        {isZh ? "请稍后重试，输入的内容会保留。" : "Please try again. Your search is still here."}
+        <div className={styles.errorActions}>
+          <button
+            ref={retryButtonRef} type="button" className={styles.retry} aria-disabled={!showRetry || undefined} tabIndex={showRetry ? undefined : -1}
+            onPointerDown={(event) => {
+              // A native disabled button can move touch focus to the outer main.
+              // Cancel only this repeated press's default focus action.
+              if (event.button === 0 && (retryInProgress.current || errorPressRef.current?.kind === "retry")) event.preventDefault();
+            }}
+            onClick={(event) => { if (!event?.defaultPrevented) retrySearch(); }} onKeyDown={handleErrorControlKeyDown}
+          >{isZh ? "重试" : "Try again"}</button>
+          {loading && <LoaderCircle size={16} className="animate-spin" aria-hidden="true" />}
+        </div>
+      </div>}
       {helpMenu && typeof document !== "undefined" && createPortal(<div ref={popupRef} className={styles.popup} style={popupPosition ?? { visibility: "hidden" }}>
         <div className={styles.hint}><strong>{isZh ? "从名字或球员 ID 开始" : "Start with a name or player ID"}</strong>{isZh ? "例如 Curry、乔丹、2544" : "Try Curry, Michael Jordan, or 2544"}</div>
         {searchHistory.length > 0 && !query && <><div className={styles.caption}>{isZh ? "最近搜索" : "Recent searches"}</div>{searchHistory.map((item) => <button key={item} type="button" className={styles.history} onMouseDown={(event) => event.preventDefault()} onClick={() => { changeQuery(item); inputRef.current?.focus(); }}>{item}</button>)}</>}
       </div>, document.body)}
-      {resultMenu && typeof document !== "undefined" && createPortal(<div ref={popupRef} className={styles.popup} style={popupPosition ?? { visibility: "hidden" }} data-player-search-popup="true">
+      {resultMenu && !showErrorPanel && typeof document !== "undefined" && createPortal(<div ref={popupRef} className={styles.popup} style={popupPosition ?? { visibility: "hidden" }} data-player-search-popup="true">
         {loading ? <div className={`${styles.hint} flex items-center gap-2`}><LoaderCircle size={16} className="animate-spin" aria-hidden="true" />{status}</div>
-          : error ? <div className={styles.hint}><strong>{status}</strong>{isZh ? "请稍后重试，输入的内容会保留。" : "Please try again. Your search is still here."}<div><button type="button" className={styles.retry} onClick={() => { allowOpen.current = true; setRetry((value) => value + 1); }}>{isZh ? "重试" : "Try again"}</button></div></div>
           : results.length === 0 ? <div className={styles.hint}><strong>{t.searchPage.noResults}</strong>{isZh ? "试试完整姓名、英文拼写或 NBA ID。" : "Try the full name, another spelling, or an NBA ID."}</div>
           : <>
             <div className={styles.caption}><span>{status}</span><span>{isZh ? "打开球员档案" : "Open player profile"}</span></div>
