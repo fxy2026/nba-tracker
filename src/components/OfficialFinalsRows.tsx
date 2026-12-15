@@ -1,7 +1,8 @@
+import Link from "next/link";
 import type { NbaPublicBox, NbaPublicBoxSide } from "@/lib/nba-public-box";
 import { validateNbaPublicBoxMinutesDiscrepancy } from "@/lib/nba-public-box-minutes";
 import type { NbaPublicFinal } from "@/lib/nba-public-finals";
-import type { OfficialFinalsDayView, OfficialFinalsGameView, OfficialFinalsSource } from "@/lib/official-finals-view";
+import type { OfficialFinalsDayView, OfficialFinalsGameView, OfficialFinalsPlayerProfileHint, OfficialFinalsSource } from "@/lib/official-finals-view";
 import { currentSeason } from "@/lib/constants";
 import { TEAM_META } from "@/lib/teams";
 import { createZonedCalendarDate } from "@/lib/zoned-calendar-date";
@@ -87,7 +88,35 @@ function minutes(seconds: number) {
   return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
 }
 
-function PlayerTable({ side, away, zh }: { side: NbaPublicBoxSide; away: boolean; zh: boolean }) {
+function verifiedPlayerLinks(value: unknown, game: NbaPublicBox["game"]): ReadonlySet<number> {
+  const verified = new Set<number>();
+  if (!Array.isArray(value) || value.length > 60) return verified;
+  const players = new Map([...game.away.players, ...game.home.players].map(player => [player.personId, player]));
+  const seen = new Set<number>();
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item) || !Object.hasOwn(item, "personId")) continue;
+    const hint = item as Partial<Record<keyof OfficialFinalsPlayerProfileHint, unknown>>;
+    const personId = hint.personId;
+    if (typeof personId !== "number" || !Number.isSafeInteger(personId) || personId <= 0) continue;
+    // A conflicting second claim makes the row ambiguous even if one claim matched.
+    if (seen.has(personId)) {
+      verified.delete(personId);
+      continue;
+    }
+    seen.add(personId);
+    const player = players.get(personId);
+    if (player && Reflect.ownKeys(hint).length === 4 &&
+        Object.hasOwn(hint, "nbaGameId") && Object.hasOwn(hint, "firstName") && Object.hasOwn(hint, "familyName") &&
+        hint.nbaGameId === game.nbaGameId && hint.firstName === player.firstName && hint.familyName === player.familyName) {
+      verified.add(personId);
+    }
+  }
+  return verified;
+}
+
+function PlayerTable({ side, away, zh, verified }: {
+  side: NbaPublicBoxSide; away: boolean; zh: boolean; verified: ReadonlySet<number>;
+}) {
   const title = away ? (zh ? "客队" : "Away") : (zh ? "主队" : "Home");
   return <table className="mt-3 w-full table-fixed text-right text-xs leading-5 tabular-nums">
     <caption className="py-2 text-left text-sm font-semibold">{title} · {side.tricode} · {side.score}</caption>
@@ -98,11 +127,22 @@ function PlayerTable({ side, away, zh }: { side: NbaPublicBoxSide; away: boolean
       <th className="w-9" scope="col">{zh ? "篮板" : "REB"}</th>
       <th className="w-9" scope="col">{zh ? "助攻" : "AST"}</th>
     </tr></thead>
-    <tbody>{side.players.map(player => <tr key={player.personId} className="border-t border-border/60">
-      <th scope="row" className="py-2 pr-1 text-left font-medium [overflow-wrap:anywhere]">{player.firstName} {player.familyName}</th>
-      <td>{minutes(player.secondsPlayed)}</td><td className="font-semibold">{player.statistics.points}</td>
-      <td>{player.statistics.reboundsTotal}</td><td>{player.statistics.assists}</td>
-    </tr>)}</tbody>
+    <tbody>{side.players.map(player => {
+      const name = `${player.firstName} ${player.familyName}`;
+      const linked = verified.has(player.personId);
+      return <tr key={player.personId} className="border-t border-border/60">
+        <th scope="row" className={`${linked ? "py-0" : "py-2"} pr-1 text-left font-medium [overflow-wrap:anywhere]`}>
+          {linked
+            ? <Link href={`/player/${player.personId}`} prefetch={false}
+                className="flex min-h-[44px] min-w-0 items-center rounded-sm text-accent underline underline-offset-2 focus-visible:bg-accent/10 scroll-mt-[calc(5rem+env(safe-area-inset-top,0px))] sm:scroll-mb-[8px]">
+                <span className="min-w-0">{name}</span>
+              </Link>
+            : name}
+        </th>
+        <td>{minutes(player.secondsPlayed)}</td><td className="font-semibold">{player.statistics.points}</td>
+        <td>{player.statistics.reboundsTotal}</td><td>{player.statistics.assists}</td>
+      </tr>;
+    })}</tbody>
   </table>;
 }
 
@@ -132,6 +172,7 @@ export function officialBox(value: unknown, selected: NbaPublicFinal, zone: stri
   const seen = new Set<number>();
   if (!validPlayers(game.away, seen, discrepancy?.teamSide === "away" ? discrepancy.playerSecondsTotal : undefined) ||
       !validPlayers(game.home, seen, discrepancy?.teamSide === "home" ? discrepancy.playerSecondsTotal : undefined)) return null;
+  const verified = verifiedPlayerLinks(body.box.playerProfileHints, game);
   const timingNote = discrepancy && (() => {
     const team = game[discrepancy.teamSide].tricode;
     const players = minutes(discrepancy.playerSecondsTotal), official = minutes(discrepancy.teamSecondsPublished);
@@ -141,8 +182,8 @@ export function officialBox(value: unknown, selected: NbaPublicFinal, zone: stri
   return <div className="pb-2">
     <p className="text-xs text-text-secondary">{zh ? "仅列有上场时间的球员。" : "Only players with recorded minutes are shown."}</p>
     {timingNote && <p className="text-xs text-text-secondary">{timingNote}</p>}
-    <PlayerTable side={game.away} away zh={zh} />
-    <PlayerTable side={game.home} away={false} zh={zh} />
+    <PlayerTable side={game.away} away zh={zh} verified={verified} />
+    <PlayerTable side={game.home} away={false} zh={zh} verified={verified} />
     <Receipt source={source} zone={zone} zh={zh} box />
   </div>;
 }

@@ -8,6 +8,14 @@ export type OfficialFinalsSource = {
   observedAt: string;
 };
 
+/** Optional verification of one exact official box row, not a roster or a URL. */
+export type OfficialFinalsPlayerProfileHint = Readonly<{
+  nbaGameId: string;
+  personId: number;
+  firstName: string;
+  familyName: string;
+}>;
+
 type OfficialFinalsBase = { date: string; complete: false };
 export type OfficialFinalsDayView = OfficialFinalsBase & {
   status: "ready";
@@ -20,7 +28,12 @@ export type OfficialFinalsGameView = OfficialFinalsBase & {
   kind: "game";
   game: NbaPublicFinal;
   source: OfficialFinalsSource;
-  box: { status: "ready"; game: NbaPublicBox["game"]; source: OfficialFinalsSource } | { status: "unavailable" };
+  box: {
+    status: "ready";
+    game: NbaPublicBox["game"];
+    source: OfficialFinalsSource;
+    playerProfileHints?: readonly OfficialFinalsPlayerProfileHint[];
+  } | { status: "unavailable" };
 };
 export type OfficialFinalsResponse =
   | OfficialFinalsDayView

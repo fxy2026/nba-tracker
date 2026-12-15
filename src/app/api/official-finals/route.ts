@@ -21,7 +21,18 @@ export async function GET(request: Request): Promise<Response> {
   const query = parseOfficialFinalsQuery(new URL(request.url).searchParams);
   if (!query) return reply({ status: "invalid-request", complete: false });
   try {
-    return reply(await readOfficialFinals(query));
+    const body = await readOfficialFinals(query);
+    if (query.gameId !== null && body.status === "ready" && body.kind === "game" &&
+        body.box.status === "ready" && body.game.nbaGameId === query.gameId && body.box.game.nbaGameId === query.gameId) {
+      try {
+        const { getOfficialFinalsPlayerProfileHints } = await import("@/lib/official-finals-player-profile-server");
+        const playerProfileHints = getOfficialFinalsPlayerProfileHints(body.box.game);
+        if (playerProfileHints.length) return reply({ ...body, box: { ...body.box, playerProfileHints } });
+      } catch {
+        // Local identity data is optional; retain the full already-verified box.
+      }
+    }
+    return reply(body);
   } catch {
     return reply({ status: "unavailable", complete: false, date: query.date });
   }
