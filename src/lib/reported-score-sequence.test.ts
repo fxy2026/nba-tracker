@@ -1,3 +1,4 @@
+import assert, { AssertionError } from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
@@ -11,6 +12,44 @@ import { getReportedScoreSequence, validateReviewedReportedScoreSequence } from 
 const game = schedule.dates.flatMap(date => date.games).find(game => game.gameId === "0022500961") as ScheduleGame;
 const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const copy = () => structuredClone(raw);
+const careerDir = "src/data/player-career-archives/";
+
+// The score review predates the 2026-10-07 career normalization. Undo only
+// the exact eight-field suffix supported by each captured Per Game row.
+// Re-serializing the rest would lose byte-level distinctions (e.g. 8.0 vs 8).
+function verifyCareerAtScoreReview(path: string, current: string, expected: string) {
+  const file = path.slice(careerDir.length);
+  const archive = JSON.parse(current);
+  const sourcePath = `docs/evidence/player-career/${file}`;
+  assert.equal(file, `${archive.player.nbaId}-${evidence.reviewDate}.json`);
+  assert.equal(archive.evidence.path, sourcePath);
+  const bytes = readFileSync(sourcePath);
+  assert.equal(sha256(bytes), archive.evidence.sha256);
+  type Table = { playerId: number; columns: string[]; seasonRows: string[][] };
+  const table: Table = JSON.parse(bytes.toString("utf8"))["per-game"];
+  assert.equal(String(table.playerId), archive.player.nbaId);
+  assert.deepEqual(table.columns.slice(0, 2), ["Season", "TEAM"]);
+  const rows = new Map(table.seasonRows.map(cells => [`${cells[0]}:${cells[1]}`, cells]));
+  assert.equal(rows.size, table.seasonRows.length);
+
+  const fields = ["FGM", "FG3M", "FTM", "GS", "TOV", "PF", "OREB", "DREB"];
+  const original = current.replace(/^      \{\n        "SEASON_ID": [^{}]+\n      \}/gm, block => {
+    const row = JSON.parse(block);
+    const key = `${row.SEASON_ID}:${row.TEAM_ABBREVIATION}`;
+    const cells = rows.get(key);
+    assert.ok(cells, `${file} ${key}`);
+    rows.delete(key);
+    const suffix = fields.map(field => {
+      const cell = cells[table.columns.indexOf(field === "FG3M" ? "3PM" : field)];
+      assert.match(cell, /^\d+(?:\.\d+)?$/);
+      return `,\n        "${field}": ${cell}`;
+    }).join("") + "\n      }";
+    assert.equal(block.slice(-suffix.length), suffix, `${file} ${key}`);
+    return block.slice(0, -suffix.length) + "\n      }";
+  });
+  assert.equal(rows.size, 0, file);
+  assert.equal(sha256(original), expected, path);
+}
 
 describe("reviewed MEM–DET factual score archive", () => {
   it("pins the exact independent-review factual file and PDF hashes", () => {
@@ -142,10 +181,39 @@ describe("reviewed MEM–DET factual score archive", () => {
     } finally { vi.unstubAllGlobals(); }
   });
 
-  it("keeps all 87 player boxes and four career archives byte-identical", () => {
+  it("matches all 91 original byte hashes after verifying the four career corrections", () => {
     expect(readdirSync("src/data/recovered-player-boxes").filter(file => file.endsWith(".json")).length).toBeGreaterThanOrEqual(87);
-    expect(readdirSync("src/data/player-career-archives").filter(file => file.endsWith(".json"))).toHaveLength(4);
-    expect(Object.entries(evidence.preservedArchives)).toHaveLength(91);
-    for (const [path, expected] of Object.entries(evidence.preservedArchives)) expect(sha256(readFileSync(path)), path).toBe(expected);
+    const careers = new Set(readdirSync(careerDir).filter(file => file.endsWith(".json")).map(file => careerDir + file));
+    expect(careers.size).toBe(4);
+    const entries = Object.entries(evidence.preservedArchives);
+    expect(entries).toHaveLength(91);
+    for (const [path, expected] of entries) {
+      if (careers.has(path)) {
+        careers.delete(path);
+        verifyCareerAtScoreReview(path, readFileSync(path, "utf8"), expected);
+      } else {
+        expect(path).toMatch(/^src\/data\/recovered-player-boxes\/\d+\.json$/);
+        expect(sha256(readFileSync(path)), path).toBe(expected);
+      }
+    }
+    expect(careers.size).toBe(0);
+  });
+
+  it.each([
+    ["unknown player", /"nbaId": "\d+"/, '"nbaId": "0"'],
+    ["unknown season", /"SEASON_ID": "[^"]+"/, '"SEASON_ID": "1999-00"'],
+    ["unknown team", /"TEAM_ABBREVIATION": "[^"]+"/, '"TEAM_ABBREVIATION": "XXX"'],
+    ["missing field", /,\n        "FGM": [\d.]+/, ""],
+    ["duplicate field", /,\n        "FGM": [\d.]+/, "$&$&"],
+    ["changed value", /"FGM": [\d.]+/, '"FGM": 6.7'],
+    ["reformatted restored value", /"TOV": 3\.0/, '"TOV": 3'],
+    ["changed original spacing", /"GP": /, '"GP":  '],
+    ["unrelated field", /"GP": \d+/, '"GP": 12'],
+  ] as const)("rejects an unreviewed career edit: %s", (_case, pattern, replacement) => {
+    const path = "src/data/player-career-archives/201939-2026-10-03.json";
+    const current = readFileSync(path, "utf8");
+    const edited = current.replace(pattern, replacement);
+    expect(edited).not.toBe(current);
+    expect(() => verifyCareerAtScoreReview(path, edited, evidence.preservedArchives[path])).toThrow(AssertionError);
   });
 });
