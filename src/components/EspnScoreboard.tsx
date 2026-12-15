@@ -3,6 +3,7 @@
 import type { EspnScoreboardView, EspnScoreGame } from '@/lib/espn-scoreboard';
 import { useLocale } from './LocaleProvider';
 import TeamLogo from './TeamLogo';
+import OfficialFinalsPanel from './OfficialFinalsPanel';
 import { TEAM_META } from '@/lib/teams';
 
 function statusLabel(game: EspnScoreGame, zh: boolean, stale: boolean): string {
@@ -31,7 +32,8 @@ export default function EspnScoreboard({ view, supplemental = false, stale = fal
     <p className="mb-3 text-xs text-text-secondary">{supplemental
       ? (zh ? 'NBA 记录未覆盖当天全部比赛。下方为 ESPN 备用比分，可能与上方记录重叠；这些卡片的详情在 ESPN 打开。'
         : 'NBA records may not cover the full day. ESPN scores below may overlap with the NBA list; details for these cards open on ESPN.')
-      : zh ? 'NBA 数据暂缺，使用 ESPN 备用比分。比赛详情在 ESPN 打开。' : 'NBA data is unavailable. Scores are supplied by ESPN; game details open on ESPN.'}</p>
+      : zh ? '下方卡片为 ESPN 备用比分。ESPN 详情链接在新窗口打开。' : 'Scores on the cards below are from ESPN. ESPN links open in a new tab.'}</p>
+    <OfficialFinalsPanel view={view} zh={zh} />
     {view.games.length === 0 ? <p className="glass-tile p-4 text-sm text-text-secondary">{zh ? 'ESPN 在所选日期未列出比赛。' : 'ESPN lists no games on the selected date.'}</p> : <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
       {view.games.map(game => <article key={game.key} className="glass-tile min-w-0 overflow-hidden p-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-text-secondary">
