@@ -10,7 +10,7 @@ type Hook =
   | { kind: 'callback'; fn: unknown; deps: readonly unknown[] };
 const runtime = vi.hoisted(() => ({
   hooks: [] as Hook[], cursor: 0, effects: [] as { index: number; effect: Effect; old?: Effect }[],
-  dirty: true, mounted: true, lateSetters: 0,
+  dirty: true, mounted: true, lateSetters: 0, portals: [] as ReactNode[],
 }));
 
 // Execute the component's actual effects with React's commit ordering: all
@@ -71,7 +71,7 @@ vi.mock('react', async original => ({
 
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: (href: string) => { window.location.href = href; } }) }));
 vi.mock('@/components/LocaleProvider', () => ({ useLocale: () => ({ locale: 'en', t: en }) }));
-vi.mock('react-dom', () => ({ createPortal: (node: ReactNode) => node }));
+vi.mock('react-dom', () => ({ createPortal: (node: ReactNode) => { runtime.portals.push(node); return node; } }));
 import SearchInput from '@/components/SearchInput';
 
 const curry = { id: 201939, name: 'Stephen Curry', aliases: [], sources: ['player-index'], href: '/player/201939', teamAbbr: 'GSW', teamLabel: 'Golden State Warriors', position: 'G', shotCoverage: null, indexProvenance: { source: 'bundled-archive', season: '2025-26', stale: true, retrievedAt: null } };
@@ -89,6 +89,7 @@ let fetcher: ReturnType<typeof vi.fn>;
 let storage: Map<string, string>;
 let writeHistory: ReturnType<typeof vi.fn>;
 const listeners = new Map<string, Set<(e: unknown) => void>>();
+let pointerHit: unknown;
 
 function nodes(node: ReactNode): ReactElement<Record<string, unknown>>[] {
   if (Array.isArray(node)) return node.flatMap(nodes);
@@ -103,7 +104,7 @@ const loading = () => nodes(tree).some(n => String(n.props.className).includes('
 function flush() {
   for (let renders = 0; runtime.dirty; renders++) {
     if (renders > 40) throw new Error('Effects did not settle');
-    runtime.dirty = false; runtime.cursor = 0; runtime.effects = [];
+    runtime.dirty = false; runtime.cursor = 0; runtime.effects = []; runtime.portals = [];
     tree = SearchInput({ initialQuery: committedQuery, variant });
     const effects = runtime.effects;
     for (const pending of effects) pending.old?.cleanup?.();
@@ -128,7 +129,19 @@ function clear() {
   const button = nodes(tree).find(n => n.type === 'button' && n.props['aria-label'] === 'Clear search')!;
   (button.props.onClick as () => void)(); flush();
 }
-function key(value: string) { const preventDefault = vi.fn(); (input().props.onKeyDown as (e: unknown) => void)({ key: value, preventDefault }); flush(); return preventDefault; }
+function key(value: string, options: { shiftKey?: boolean; repeat?: boolean } = {}) { const preventDefault = vi.fn(); (input().props.onKeyDown as (e: unknown) => void)({ key: value, ...options, preventDefault }); flush(); return preventDefault; }
+const retryButton = () => nodes(tree).find(n => n.type === 'button' && n.props.children === 'Try again');
+function focusInputSpy() {
+  const focus = vi.fn(() => (input().props.onFocus as () => void)());
+  (input().props.ref as { current: unknown }).current = { focus };
+  return focus;
+}
+function retryClick() {
+  const button = retryButton();
+  expect(button).toBeDefined();
+  (button!.props.onClick as () => void)();
+  flush();
+}
 function response(rows: Row[]) { return { ok: true, json: async () => ({ data: rows }) }; }
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r; }); return { promise, resolve }; }
 function signal(call = 0): AbortSignal { return fetcher.mock.calls[call][1].signal; }
@@ -142,12 +155,12 @@ function replayEffects() {
 
 beforeEach(() => {
   runtime.hooks = []; runtime.cursor = 0; runtime.effects = []; runtime.dirty = true;
-  runtime.mounted = true; runtime.lateSetters = 0; committedQuery = ''; variant = 'page'; listeners.clear();
+  runtime.mounted = true; runtime.lateSetters = 0; committedQuery = ''; variant = 'page'; listeners.clear(); pointerHit = null;
   vi.useFakeTimers();
   storage = new Map();
   writeHistory = vi.fn();
   vi.stubGlobal('window', { location: { get href() { return url.href; }, set href(value: string) { url = new URL(value, url); } }, history: { replaceState: writeHistory, pushState: writeHistory } });
-  vi.stubGlobal('document', { body: {}, addEventListener: (name: string, fn: (e: unknown) => void) => { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name)!.add(fn); }, removeEventListener: (name: string, fn: (e: unknown) => void) => listeners.get(name)?.delete(fn) });
+  vi.stubGlobal('document', { body: {}, elementFromPoint: () => pointerHit, addEventListener: (name: string, fn: (e: unknown) => void) => { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name)!.add(fn); }, removeEventListener: (name: string, fn: (e: unknown) => void) => listeners.get(name)?.delete(fn) });
   vi.stubGlobal('localStorage', { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) });
   fetcher = vi.fn(async (request: string) => response(new URL(request, 'https://example.test').searchParams.get('q') === 'Curry' ? [curry] : [lebron]));
   vi.stubGlobal('fetch', fetcher);
@@ -350,6 +363,356 @@ describe('homepage player search keyboard, disclosure and errors', () => {
     const form = nodes(tree).find(n => n.type === 'form')!; const preventDefault = vi.fn();
     (form.props.onSubmit as (event: unknown) => void)({ preventDefault }); flush();
     expect(preventDefault).toHaveBeenCalledTimes(1); expect(url.pathname).toBe('/search'); expect(url.searchParams.get('q')).toBe('Michael Jordan');
+  });
+});
+
+
+describe('SearchInput keyboard error recovery', () => {
+  it.each(['page', 'home'] as const)('keeps a real retry after Clear in the %s keyboard order', async entry => {
+    variant = entry;
+    fetcher.mockResolvedValueOnce({ ok: false });
+    mount(); type('Curry'); await advance();
+    expect(retryButton()).toBeDefined();
+    expect(key('Tab')).not.toHaveBeenCalled();
+    expect(retryButton()).toBeDefined(); // Native Tab moves to Clear before retry.
+    const buttons = nodes(tree).filter(n => n.type === 'button');
+    const clear = buttons.findIndex(button => button.props['aria-label'] === 'Clear search');
+    const retry = buttons.indexOf(retryButton()!);
+    expect(clear).toBeGreaterThanOrEqual(0); expect(retry).toBeGreaterThan(clear);
+    expect(retryButton()!.props.type).toBe('button');
+    expect(runtime.portals.some(node => nodes(node).includes(retryButton()!))).toBe(false);
+    expect(key('Tab', { shiftKey: true })).not.toHaveBeenCalled();
+    expect(retryButton()).toBeUndefined(); // Leaving backward still dismisses.
+  });
+
+  it('retries the original query on Enter instead of navigating and ignores a repeated Enter', async () => {
+    const pending = deferred<ReturnType<typeof response>>();
+    fetcher.mockResolvedValueOnce({ ok: false }).mockImplementationOnce(() => pending.promise);
+    mount('Curry'); await advance(); const focus = focusInputSpy();
+    const before = url.href;
+    expect(key('Enter')).toHaveBeenCalledTimes(1);
+    expect(focus).toHaveBeenCalledTimes(1);
+    expect(retryButton()?.props['aria-disabled']).toBe(true);
+    expect(loading()).toBe(true);
+    expect(key('Enter', { repeat: true })).toHaveBeenCalledTimes(1);
+    const form = nodes(tree).find(n => n.type === 'form')!;
+    (form.props.onSubmit as (event: unknown) => void)({ preventDefault: vi.fn() }); flush();
+    expect(url.href).toBe(before);
+    await advance();
+    expect(fetcher.mock.calls.map(([path]) => path)).toEqual([
+      '/api/players/search?q=Curry&limit=30', '/api/players/search?q=Curry&limit=30',
+    ]);
+    pending.resolve(response([curry])); await settle();
+    expect(key('Enter', { repeat: true })).toHaveBeenCalledTimes(1);
+    expect(url.href).toBe(before);
+    key('ArrowDown'); expect(input().props['aria-activedescendant']).toBe('player-search-test-players-201939');
+    expect(key('Enter')).toHaveBeenCalledTimes(1); expect(url.pathname).toBe('/player/201939');
+  });
+
+  it('focuses the input only once on rapid activation and permits another retry after failure', async () => {
+    fetcher.mockResolvedValueOnce({ ok: false }).mockResolvedValueOnce({ ok: false });
+    mount('Curry'); await advance(); const focus = focusInputSpy();
+    const click = retryButton()!.props.onClick as () => void;
+    click(); click(); flush();
+    expect(focus).toHaveBeenCalledTimes(1); expect(retryButton()?.props['aria-disabled']).toBe(true);
+    await advance();
+    expect(fetcher).toHaveBeenCalledTimes(2); expect(retryButton()).toBeDefined();
+    retryClick(); await advance();
+    expect(fetcher).toHaveBeenCalledTimes(3); expect(destinations()).toEqual(['/player/201939']);
+  });
+
+
+  it('keeps the same disabled retry target through the double-touch debounce gap and the request', async () => {
+    const pending = deferred<ReturnType<typeof response>>();
+    fetcher.mockResolvedValueOnce({ ok: false }).mockImplementationOnce(() => pending.promise);
+    mount('201939'); await advance();
+    const before = retryButton()!;
+    const buttonBefore = nodes(tree).indexOf(before);
+    const clearBefore = nodes(tree).findIndex(n => n.props['aria-label'] === 'Clear search');
+    expect(clearBefore).toBeGreaterThan(-1);
+    retryClick();
+    const staysInPlace = () => {
+      const button = retryButton()!;
+      expect(button).toBeDefined();
+      expect(button.props).toMatchObject({ type: 'button', className: before.props.className,
+        children: before.props.children, 'aria-disabled': true });
+      expect(nodes(tree).indexOf(button)).toBe(buttonBefore);
+      expect(runtime.portals.some(node => nodes(node).includes(button))).toBe(false);
+      expect(query()).toBe('201939');
+    };
+    await advance(80); staysInPlace();
+    // Even a dispatched click on this aria-disabled button must not queue a second request.
+    (before.props.onClick as () => void)(); flush();
+    await advance(169); staysInPlace(); expect(fetcher).toHaveBeenCalledTimes(1);
+    await advance(1); staysInPlace();
+    expect(fetcher.mock.calls.map(([path]) => path)).toEqual([
+      '/api/players/search?q=201939&limit=30', '/api/players/search?q=201939&limit=30',
+    ]);
+    expect(url.searchParams.get('q')).toBe('201939');
+    pending.resolve(response([curry])); await settle();
+    expect(retryButton()).toBeUndefined(); expect(destinations()).toEqual(['/player/201939']);
+  });
+
+  it('allows editing in the debounce gap without sending the cancelled retry', async () => {
+    fetcher.mockResolvedValueOnce({ ok: false });
+    mount('201939'); await advance();
+    retryClick(); await advance(80);
+    expect(retryButton()?.props['aria-disabled']).toBe(true);
+    type('James'); expect(query()).toBe('James'); expect(retryButton()).toBeUndefined();
+    await advance();
+    expect(fetcher.mock.calls.map(([path]) => path)).toEqual([
+      '/api/players/search?q=201939&limit=30', '/api/players/search?q=James&limit=30',
+    ]);
+    expect(destinations()).toEqual(['/player/2544']);
+  });
+
+
+  it.each(['touch', 'mouse'] as const)('prevents focus moving to the outer main on repeating the retry %s press', async pointerType => {
+    fetcher.mockResolvedValueOnce({ ok: false }).mockResolvedValueOnce(response([curry]));
+    mount('201939'); await advance(); const focus = focusInputSpy();
+    const retryTarget = {};
+    const outsideMain = {};
+    const wrapper = nodes(tree).find(n => n.props['data-player-search'])!;
+    (wrapper.props.ref as { current: unknown }).current = { contains: (target: unknown) => target === retryTarget };
+    const pointerDown = (button: ReactElement<Record<string, unknown>>, buttonNumber = 0) => {
+      const preventDefault = vi.fn();
+      for (const listener of listeners.get('pointerdown') ?? []) listener({ target: retryTarget });
+      (button.props.onPointerDown as ((event: unknown) => void) | undefined)?.({ pointerType, button: buttonNumber, preventDefault });
+      // Model the browser's default focus step: under a native disabled
+      // control this falls back to the focusable <main> outside the search.
+      if (!preventDefault.mock.calls.length) {
+        for (const listener of listeners.get('focusin') ?? []) listener({ target: button.props.disabled ? outsideMain : retryTarget });
+      }
+      flush();
+      return preventDefault;
+    };
+    const ready = retryButton()!;
+    expect(pointerDown(ready)).not.toHaveBeenCalled();
+    expect(ready.props.tabIndex).toBeUndefined();
+    retryClick(); await advance(80);
+    const busy = retryButton()!;
+    expect(pointerDown(busy)).toHaveBeenCalledTimes(1);
+    expect(pointerDown(busy, 2)).not.toHaveBeenCalled();
+    expect(retryButton()).toBeDefined();
+    expect(busy.props['aria-disabled']).toBe(true);
+    expect(busy.props.tabIndex).toBe(-1);
+    expect(busy.props.disabled).not.toBe(true);
+    (busy.props.onClick as () => void)(); flush(); await advance(170);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(query()).toBe('201939'); expect(focus).toHaveBeenCalledTimes(1);
+    expect(destinations()).toEqual(['/player/201939']);
+    key('ArrowDown'); expect(input().props['aria-activedescendant']).toBe('player-search-test-players-201939');
+  });
+
+  it.each(['pointerdown', 'focusin'])('still leaves a real outside %s alone during retry', async name => {
+    const pending = deferred<ReturnType<typeof response>>();
+    fetcher.mockResolvedValueOnce({ ok: false }).mockImplementationOnce(() => pending.promise);
+    mount('Curry'); await advance(); const focus = focusInputSpy();
+    retryClick(); await advance(80);
+    (nodes(tree).find(n => n.props['data-player-search'])!.props.ref as { current: unknown }).current = { contains: () => false };
+    const preventDefault = vi.fn();
+    for (const listener of listeners.get(name) ?? []) listener({ target: {}, preventDefault });
+    flush(); await advance(170); pending.resolve(response([curry])); await settle();
+    expect(preventDefault).not.toHaveBeenCalled(); expect(focus).toHaveBeenCalledTimes(1);
+    expect(retryButton()).toBeUndefined(); expect(destinations()).toEqual([]); expect(query()).toBe('Curry');
+  });
+
+
+  it.each(['touch', 'mouse'] as const)('waits for the actual outside shortcut click during a %s press', async pointerType => {
+    fetcher.mockResolvedValueOnce({ ok: false });
+    mount('Curry'); await advance();
+    const wrapper = nodes(tree).find(n => n.props['data-player-search'])!;
+    (wrapper.props.ref as { current: unknown }).current = { contains: () => false };
+    const errorPanel = nodes(tree).find(n => n.props['aria-busy'] !== undefined)!;
+    const nativePanel = errorPanel.props.ref as { current: unknown } | undefined;
+    if (nativePanel) nativePanel.current = {};
+    const text = {};
+    const shortcut = { contains: (target: unknown) => target === text };
+    const preventDefault = vi.fn();
+    const fire = (event: string, target: unknown) => {
+      for (const listener of listeners.get(event) ?? []) listener({ target, preventDefault, button: 0, pointerType, pointerId: 42 });
+      flush();
+    };
+    fire('pointerdown', text);
+    expect(retryButton()).toBeDefined();
+    fire('focusin', shortcut);
+    expect(retryButton()).toBeDefined();
+    fire('pointerup', text);
+    expect(retryButton()).toBeDefined();
+    fire('click', shortcut);
+    expect(retryButton()).toBeUndefined();
+    expect(preventDefault).not.toHaveBeenCalled();
+    expect(query()).toBe('Curry'); expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['pointercancel', 'keydown', 'separate focus'] as const)('does not keep an outside focus pending after %s', async end => {
+    fetcher.mockResolvedValueOnce({ ok: false });
+    mount('Curry'); await advance();
+    const wrapper = nodes(tree).find(n => n.props['data-player-search'])!;
+    (wrapper.props.ref as { current: unknown }).current = { contains: () => false };
+    const errorPanel = nodes(tree).find(n => n.props['aria-busy'] !== undefined)!;
+    const nativePanel = errorPanel.props.ref as { current: unknown } | undefined;
+    if (nativePanel) nativePanel.current = {};
+    const shortcut = { contains: () => false };
+    const focusTarget = end === 'separate focus' ? { contains: () => false } : shortcut;
+    const fire = (event: string, target: unknown) => {
+      for (const listener of listeners.get(event) ?? []) listener({ target, button: 0, pointerType: 'touch', pointerId: 42 });
+      flush();
+    };
+    fire('pointerdown', shortcut);
+    expect(retryButton()).toBeDefined();
+    if (end !== 'separate focus') fire(end, shortcut);
+    fire('focusin', focusTarget);
+    expect(retryButton()).toBeUndefined();
+    expect(query()).toBe('Curry'); expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases the retry guard at a timed-out attempt and discards its late body', async () => {
+    const oldBody = deferred<{ data: Row[] }>();
+    fetcher.mockResolvedValueOnce({ ok: false }).mockResolvedValueOnce({ ok: true, json: () => oldBody.promise });
+    mount('Curry'); await advance();
+    retryClick(); await advance(); await advance(8000);
+    expect(signal(1).aborted).toBe(true); expect(retryButton()).toBeDefined();
+    retryClick(); await advance();
+    oldBody.resolve({ data: [lebron] }); await settle();
+    expect(fetcher).toHaveBeenCalledTimes(3); expect(destinations()).toEqual(['/player/201939']);
+  });
+
+  it.each(['clear', 'type', 'navigation'] as const)('cancels a retry before stale data can replace %s', async edit => {
+    const oldBody = deferred<{ data: Row[] }>();
+    fetcher.mockResolvedValueOnce({ ok: false }).mockResolvedValueOnce({ ok: true, json: () => oldBody.promise });
+    mount('Curry'); await advance(); retryClick(); await advance();
+    if (edit === 'clear') clear(); else if (edit === 'type') type('James'); else navigate('James');
+    expect(signal(1).aborted).toBe(true);
+    await advance();
+    oldBody.resolve({ data: [curry] }); await settle();
+    expect(query()).toBe(edit === 'clear' ? '' : 'James');
+    expect(destinations()).toEqual(edit === 'clear' ? [] : ['/player/2544']);
+    expect(loading()).toBe(false); expect(fetcher).toHaveBeenCalledTimes(edit === 'clear' ? 2 : 3);
+  });
+
+  it.each(['retry', 'clear'] as const)('closes the error on Escape from %s without submitting or losing the draft', async control => {
+    fetcher.mockResolvedValueOnce({ ok: false });
+    mount('Curry'); await advance(); const focus = focusInputSpy();
+    const button = control === 'retry' ? retryButton()! : nodes(tree).find(n => n.type === 'button' && n.props['aria-label'] === 'Clear search')!;
+    const preventDefault = vi.fn();
+    expect(button.props.onKeyDown).toBeTypeOf('function');
+    (button.props.onKeyDown as (e: unknown) => void)({ key: 'Escape', preventDefault }); flush();
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(focus).toHaveBeenCalledTimes(1); expect(retryButton()).toBeUndefined();
+    expect(query()).toBe('Curry'); expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+});
+
+
+describe('SearchInput preserves native shortcut activation while a retry settles', () => {
+  async function settlingDuringPress() {
+    const pending = deferred<ReturnType<typeof response>>();
+    fetcher.mockResolvedValueOnce({ ok: false }).mockImplementationOnce(() => pending.promise);
+    mount('201939'); await advance(); retryClick(); await advance();
+    const wrapper = nodes(tree).find(n => n.props['data-player-search'])!;
+    (wrapper.props.ref as { current: unknown }).current = { contains: () => false };
+    (nodes(tree).find(n => n.props['aria-busy'] !== undefined)!.props.ref as { current: unknown }).current = {};
+    const shortcut = { contains: (target: unknown) => target === shortcut };
+    const other = { contains: () => false };
+    const preventDefault = vi.fn();
+    pointerHit = shortcut;
+    const fire = (event: string, target: unknown = shortcut) => {
+      for (const listener of listeners.get(event) ?? []) listener({
+        target, button: 0, pointerType: 'touch', pointerId: 42, clientX: 50, clientY: 230, preventDefault,
+      });
+      flush();
+    };
+    fire('pointerdown');
+    fire('focusin');
+    pending.resolve(response([curry])); await settle();
+    expect(nodes(tree).find(n => n.props['aria-busy'] !== undefined)?.props['aria-hidden']).toBe(true);
+    expect(destinations()).toEqual([]);
+    return { fire, other, preventDefault };
+  }
+
+  it('keeps space through release on the same target, and dismisses only after the real click', async () => {
+    const { fire, preventDefault } = await settlingDuringPress();
+    fire('pointerup');
+    expect(nodes(tree).find(n => n.props['aria-busy'] !== undefined)).toBeDefined();
+    fire('click');
+    expect(nodes(tree).find(n => n.props['aria-busy'] !== undefined)).toBeUndefined();
+    expect(destinations()).toEqual([]); expect(query()).toBe('201939');
+    expect(fetcher).toHaveBeenCalledTimes(2); expect(preventDefault).not.toHaveBeenCalled();
+  });
+
+  it.each(['pointercancel', 'drag release', 'dragstart', 'contextmenu', 'keydown', 'new pointer'] as const)(
+    'releases the reserved space on %s even when no click arrives', async end => {
+      const { fire, other, preventDefault } = await settlingDuringPress();
+      if (end === 'drag release') { pointerHit = other; fire('pointerup'); }
+      else if (end === 'new pointer') fire('pointerdown', null);
+      else fire(end);
+      expect(nodes(tree).find(n => n.props['aria-busy'] !== undefined)).toBeUndefined();
+      expect(destinations()).toEqual(['/player/201939']);
+      expect(fetcher).toHaveBeenCalledTimes(2); expect(preventDefault).not.toHaveBeenCalled();
+    },
+  );
+
+
+  it.each(['success', 'failure'] as const)('keeps an already-pressed retry inert when it settles with %s', async outcome => {
+    const pending = deferred<{ ok: boolean } | ReturnType<typeof response>>();
+    fetcher.mockResolvedValueOnce({ ok: false }).mockImplementationOnce(() => pending.promise);
+    mount('201939'); await advance(); retryClick(); await advance();
+    const button = retryButton()!;
+    const retryTarget = { contains: (target: unknown) => target === retryTarget };
+    const retryRef = button.props.ref as { current: unknown } | undefined;
+    if (retryRef) retryRef.current = retryTarget;
+    (nodes(tree).find(n => n.props['data-player-search'])!.props.ref as { current: unknown }).current = retryTarget;
+    (nodes(tree).find(n => n.props['aria-busy'] !== undefined)!.props.ref as { current: unknown }).current = {};
+    pointerHit = retryTarget;
+    const event = {
+      target: retryTarget, pointerId: 5, button: 0, pointerType: 'touch',
+      defaultPrevented: false, preventDefault() { this.defaultPrevented = true; },
+    };
+    const fire = (name: string) => {
+      for (const listener of listeners.get(name) ?? []) listener(event);
+      flush();
+    };
+    fire('pointerdown');
+    pending.resolve(outcome === 'success' ? response([curry]) : { ok: false });
+    await settle();
+    expect(retryButton()?.props['aria-disabled']).toBe(true);
+    expect(destinations()).toEqual([]);
+    fire('pointerup');
+    const onClick = retryButton()!.props.onClick as (e: unknown) => void;
+    fire('click');
+    expect(event.defaultPrevented).toBe(true);
+    onClick(event); flush(); await advance();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(destinations()).toEqual(outcome === 'success' ? ['/player/201939'] : []);
+    expect(retryButton()?.props['aria-disabled']).toBeUndefined();
+  });
+
+  it.each(['touchend', 'touchcancel'] as const)('releases a multi-touch hold at final %s without waiting for a click', async end => {
+    const { fire, other } = await settlingDuringPress();
+    const fireTouch = (event: string, count: number) => {
+      for (const listener of listeners.get(event) ?? []) listener({ touches: Array(count).fill(other) });
+      flush();
+    };
+    fireTouch('touchstart', 2);
+    fire('pointerup');
+    fireTouch(end, 1);
+    expect(nodes(tree).find(n => n.props['aria-busy'] !== undefined)).toBeDefined();
+    fireTouch(end, 0);
+    expect(nodes(tree).find(n => n.props['aria-busy'] !== undefined)).toBeUndefined();
+    expect(destinations()).toEqual(['/player/201939']);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['edit', 'clear'] as const)('does not carry the reserved space or accepted old results into %s', async action => {
+    const { preventDefault } = await settlingDuringPress();
+    if (action === 'edit') type('James'); else clear();
+    expect(nodes(tree).find(n => n.props['aria-busy'] !== undefined)).toBeUndefined();
+    expect(destinations()).toEqual([]);
+    await advance();
+    expect(destinations()).toEqual(action === 'edit' ? ['/player/2544'] : []);
+    expect(fetcher).toHaveBeenCalledTimes(action === 'edit' ? 3 : 2);
+    expect(preventDefault).not.toHaveBeenCalled();
   });
 });
 
