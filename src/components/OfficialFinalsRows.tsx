@@ -1,4 +1,5 @@
-import type { NbaPublicBox, NbaPublicBoxPlayer, NbaPublicBoxSide } from "@/lib/nba-public-box";
+import type { NbaPublicBox, NbaPublicBoxSide } from "@/lib/nba-public-box";
+import { validateNbaPublicBoxMinutesDiscrepancy } from "@/lib/nba-public-box-minutes";
 import type { NbaPublicFinal } from "@/lib/nba-public-finals";
 import type { OfficialFinalsDayView, OfficialFinalsGameView, OfficialFinalsSource } from "@/lib/official-finals-view";
 import { currentSeason } from "@/lib/constants";
@@ -50,7 +51,7 @@ function matches(game: NbaPublicFinal | NbaPublicBox["game"], selected: NbaPubli
     same(game.away, selected.away) && same(game.home, selected.home);
 }
 
-function validPlayers(team: NbaPublicBoxSide, seen: Set<number>) {
+function validPlayers(team: NbaPublicBoxSide, seen: Set<number>, verifiedPlayerTotal?: number) {
   if (!Array.isArray(team.players) || team.players.length < 5 || team.players.length > 30) return false;
   const duration = 60 * (48 + 5 * (team.periodPoints.length - 4));
   let seconds = 0, points = 0;
@@ -63,7 +64,7 @@ function validPlayers(team: NbaPublicBoxSide, seen: Set<number>) {
     seconds += row.secondsPlayed;
     points += row.statistics.points;
   }
-  return seconds === duration * 5 && points === team.score;
+  return seconds === (verifiedPlayerTotal ?? duration * 5) && points === team.score;
 }
 
 function localTime(utc: string, zone: string, zh: boolean) {
@@ -82,9 +83,12 @@ function Receipt({ source, zone, zh, box = false }: { source: OfficialFinalsSour
   </p>;
 }
 
+function minutes(seconds: number) {
+  return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+}
+
 function PlayerTable({ side, away, zh }: { side: NbaPublicBoxSide; away: boolean; zh: boolean }) {
   const title = away ? (zh ? "客队" : "Away") : (zh ? "主队" : "Home");
-  const minutes = (p: NbaPublicBoxPlayer) => Math.floor(p.secondsPlayed / 60) + ":" + String(p.secondsPlayed % 60).padStart(2, "0");
   return <table className="mt-3 w-full table-fixed text-right text-xs leading-5 tabular-nums">
     <caption className="py-2 text-left text-sm font-semibold">{title} · {side.tricode} · {side.score}</caption>
     <thead className="text-text-secondary"><tr>
@@ -96,7 +100,7 @@ function PlayerTable({ side, away, zh }: { side: NbaPublicBoxSide; away: boolean
     </tr></thead>
     <tbody>{side.players.map(player => <tr key={player.personId} className="border-t border-border/60">
       <th scope="row" className="py-2 pr-1 text-left font-medium [overflow-wrap:anywhere]">{player.firstName} {player.familyName}</th>
-      <td>{minutes(player)}</td><td className="font-semibold">{player.statistics.points}</td>
+      <td>{minutes(player.secondsPlayed)}</td><td className="font-semibold">{player.statistics.points}</td>
       <td>{player.statistics.reboundsTotal}</td><td>{player.statistics.assists}</td>
     </tr>)}</tbody>
   </table>;
@@ -121,11 +125,22 @@ export function officialBox(value: unknown, selected: NbaPublicFinal, zone: stri
   const { source, game } = body.box;
   const expected = "https://www.nba.com/game/" + selected.away.tricode.toLowerCase() + "-vs-" +
     selected.home.tricode.toLowerCase() + "-" + selected.nbaGameId + "/box-score";
+  if (!validSource(source, expected) || !matches(game, selected) || !validFinal(selected, selected.gameDate, source.observedAt)) return null;
+  const hasDiscrepancy = Object.hasOwn(game, "minutesDiscrepancy");
+  const discrepancy = hasDiscrepancy ? validateNbaPublicBoxMinutesDiscrepancy(game, game.minutesDiscrepancy) : null;
+  if (hasDiscrepancy && !discrepancy) return null;
   const seen = new Set<number>();
-  if (!validSource(source, expected) || !matches(game, selected) || !validFinal(selected, selected.gameDate, source.observedAt) ||
-      !validPlayers(game.away, seen) || !validPlayers(game.home, seen)) return null;
+  if (!validPlayers(game.away, seen, discrepancy?.teamSide === "away" ? discrepancy.playerSecondsTotal : undefined) ||
+      !validPlayers(game.home, seen, discrepancy?.teamSide === "home" ? discrepancy.playerSecondsTotal : undefined)) return null;
+  const timingNote = discrepancy && (() => {
+    const team = game[discrepancy.teamSide].tricode;
+    const players = minutes(discrepancy.playerSecondsTotal), official = minutes(discrepancy.teamSecondsPublished);
+    return zh ? `${team} 球员上场时间合计 ${players}，NBA 官网公布的队总时间为 ${official}。各球员时间按原值显示。`
+      : `${team} player minutes total ${players}; the NBA.com published team total is ${official}. Individual minutes are shown as published.`;
+  })();
   return <div className="pb-2">
     <p className="text-xs text-text-secondary">{zh ? "仅列有上场时间的球员。" : "Only players with recorded minutes are shown."}</p>
+    {timingNote && <p className="text-xs text-text-secondary">{timingNote}</p>}
     <PlayerTable side={game.away} away zh={zh} />
     <PlayerTable side={game.home} away={false} zh={zh} />
     <Receipt source={source} zone={zone} zh={zh} box />

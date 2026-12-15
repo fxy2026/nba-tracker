@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { parseNbaPublicBox } from "./nba-public-box";
+import { validateNbaPublicBoxMinutesDiscrepancy } from "./nba-public-box-minutes";
 import { MAX_HTML_BYTES } from "./nba-public-page";
 
 const tag = (body: string) => '<script id="__NEXT_DATA__" type="application/json">' + body + "</script>";
@@ -209,5 +210,112 @@ describe("NBA official public box score", () => {
     expect(parseNbaPublicBox(tag(JSON.stringify({
       props: { pageProps: { game, padding: "x".repeat(1024 * 1024) } },
     })), context)).toBeNull();
+  });
+});
+
+type Side = "home" | "away";
+const teamKey = (side: Side) => side === "home" ? "homeTeam" : "awayTeam";
+function oneSecondFixture(side: Side = "away", overtime = false) {
+  const { game, context } = sample(overtime);
+  const stats = () => ({ minutes: overtime ? "265:00" : "240:00" });
+  const home = Object.assign(game.homeTeam, { statistics: stats() });
+  const away = Object.assign(game.awayTeam, { statistics: stats() });
+  const team = side === "home" ? home : away;
+  team.players[0].statistics.minutes = overtime ? "52:00" : "47:00";
+  const bench = unplayed(team.players[0], 999901, "1:01");
+  bench.firstName = "Bench";
+  team.players.push(bench);
+  return { game: { ...game, homeTeam: home, awayTeam: away }, context, team, bench };
+}
+type ExceptionFixture = ReturnType<typeof oneSecondFixture>;
+
+describe("an explicitly bounded one-second discrepancy in regulation playing time", () => {
+  it.each(["away", "home"] as const)("retains exact individual values and marks only the %s side", side => {
+    const { game, context, team } = oneSecondFixture(side);
+    const result = parseNbaPublicBox(html(game), context);
+    expect(result?.game.minutesDiscrepancy).toEqual({
+      kind: "player-total-over-team-by-one-second", teamSide: side, teamId: team.teamId,
+      teamSecondsPublished: 14_400, playerSecondsTotal: 14_401,
+    });
+    expect(result?.game[side].players).toHaveLength(6);
+    expect(result?.game[side].players.map(p => p.secondsPlayed)).toEqual([2820, 2880, 2880, 2880, 2880, 61]);
+    expect(result?.game[side === "away" ? "home" : "away"].players.map(p => p.secondsPlayed)).toEqual(Array(5).fill(2880));
+  });
+
+  it("keeps an ordinary regulation or overtime table unchanged without team-minute metadata", () => {
+    for (const overtime of [false, true]) {
+      const { game, context } = sample(overtime);
+      // Existing full-overlap totals are not subject to the exception's
+      // additional whole-team plus/minus proof or new metadata shape.
+      game.awayTeam.players[0].statistics.plusMinusPoints--;
+      const result = parseNbaPublicBox(html(game), context);
+      expect(result?.game.away.players).toHaveLength(5);
+      expect(result!.game).not.toHaveProperty("minutesDiscrepancy");
+    }
+  });
+
+  it("does not extend the new exception to overtime", () => {
+    const { game, context } = oneSecondFixture("away", true);
+    expect(parseNbaPublicBox(html(game), context)).toBeNull();
+  });
+
+  it.each<[string, (fixture: ExceptionFixture) => void]>([
+    ["no separately published team minutes", ({ team }) => { Reflect.deleteProperty(team, "statistics"); }],
+    ["contrary published team minutes", ({ team }) => { team.statistics.minutes = "240:01"; }],
+    ["an alternate team-total encoding", ({ team }) => { team.statistics.minutes = "PT240M"; }],
+    ["no independently published opponent minutes", ({ game }) => { Reflect.deleteProperty(game.homeTeam, "statistics"); }],
+    ["an opposing minute deficit", ({ game }) => { game.homeTeam.players[0].statistics.minutes = "47:59"; }],
+    ["two discrepant teams", ({ game }) => {
+      const extra = unplayed(game.homeTeam.players[0], 999902, "1:01"); extra.firstName = "Extra";
+      game.homeTeam.players[0].statistics.minutes = "47:00"; game.homeTeam.players.push(extra);
+    }],
+    ["a one-second deficit", ({ bench }) => { bench.statistics.minutes = "0:59"; }],
+    ["a two-second surplus", ({ bench }) => { bench.statistics.minutes = "1:02"; }],
+    ["a malformed player time", ({ bench }) => { bench.statistics.minutes = "0:61"; }],
+    ["a missing positive-minute row", ({ team }) => { team.players.pop(); }],
+    ["a duplicate player across teams", ({ game, bench }) => { bench.personId = game.homeTeam.players[0].personId; }],
+    ["a player's time beyond the game length", ({ team, bench }) => {
+      team.players[0].statistics.minutes = "48:01"; bench.statistics.minutes = "0:00";
+    }],
+    ["a point total contradicting the recorded final", ({ bench }) => { bench.statistics.points++; bench.statistics.freeThrowsMade++; bench.statistics.freeThrowsAttempted++; }],
+    ["bad shooting arithmetic despite the expected point total", ({ team }) => { team.players[0].statistics.threePointersMade++; }],
+    ["a plus/minus discrepancy for the annotated team", ({ team }) => { team.players[0].statistics.plusMinusPoints--; }],
+    ["a plus/minus discrepancy for the opposing team", ({ game }) => { game[teamKey("home")].players[0].statistics.plusMinusPoints++; }],
+    ["a period score contradiction", ({ team }) => { team.periods[0].score--; team.periods[1].score++; }],
+    ["a swapped court identity", ({ team }) => { team.teamId = 1610612752; team.teamTricode = "NYK"; }],
+  ])("still rejects %s", (_, corrupt) => {
+    const fixture = oneSecondFixture();
+    corrupt(fixture);
+    expect(parseNbaPublicBox(html(fixture.game), fixture.context)).toBeNull();
+  });
+});
+
+describe("client-safe readback of the explicit exception", () => {
+  function readback() {
+    const { game, context } = oneSecondFixture();
+    const parsed = parseNbaPublicBox(html(game), context)!.game;
+    return { parsed, evidence: parsed.minutesDiscrepancy! };
+  }
+
+  it("recomputes the proof from both teams and returns only the defined evidence", () => {
+    const { parsed, evidence } = readback();
+    expect(validateNbaPublicBoxMinutesDiscrepancy(parsed, { ...evidence, privateOrUnexpected: "not exported" })).toEqual(evidence);
+  });
+
+  it("cannot use a marker from an ordinary game or a marker assigned to a different side", () => {
+    const { parsed, evidence } = readback();
+    expect(validateNbaPublicBoxMinutesDiscrepancy(parsed, undefined)).toBeNull();
+    expect(validateNbaPublicBoxMinutesDiscrepancy(parsed, { ...evidence, playerSecondsTotal: 14_402 })).toBeNull();
+    expect(validateNbaPublicBoxMinutesDiscrepancy(parsed, { ...evidence, teamSecondsPublished: "240:00" })).toBeNull();
+    expect(validateNbaPublicBoxMinutesDiscrepancy(parsed, { ...evidence, teamId: parsed.home.teamId })).toBeNull();
+    expect(validateNbaPublicBoxMinutesDiscrepancy(parsed, { ...evidence, teamSide: "home", teamId: parsed.home.teamId })).toBeNull();
+    const normal = sample();
+    expect(validateNbaPublicBoxMinutesDiscrepancy(parseNbaPublicBox(html(normal.game), normal.context)!.game, evidence)).toBeNull();
+  });
+
+  it("fails closed on a malformed positive appearance instead of displaying an unverified table", () => {
+    const { parsed, evidence } = readback();
+    const wrong = { ...parsed.home.players[0], statistics: { ...parsed.home.players[0].statistics, assists: -1 } };
+    expect(validateNbaPublicBoxMinutesDiscrepancy({ ...parsed, home: { ...parsed.home, players: [wrong, ...parsed.home.players.slice(1)] } }, evidence)).toBeNull();
   });
 });

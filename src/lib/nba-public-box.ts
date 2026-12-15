@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { hasUniqueKeys, nextDataScript } from "./nba-public-page";
+import { isPublicBoxPlayerName, readNbaPublicBoxStatistics, validateNbaPublicBoxMinutesDiscrepancy,
+  type NbaPublicBoxMinutesDiscrepancy, type NbaPublicBoxStatistics } from "./nba-public-box-minutes";
 import { officialScheduleSeasonYear } from "./recovery-official-schedule";
 import { TEAM_META } from "./teams";
 
@@ -23,12 +25,7 @@ export interface NbaPublicBoxContext {
   readonly observedAt: string;
   readonly expected: NbaPublicBoxExpected;
 }
-const countKeys = [
-  "points", "reboundsTotal", "assists", "steals", "blocks", "turnovers", "foulsPersonal",
-  "fieldGoalsMade", "fieldGoalsAttempted", "threePointersMade", "threePointersAttempted",
-  "freeThrowsMade", "freeThrowsAttempted",
-] as const;
-export type NbaPublicBoxStatistics = Readonly<Record<typeof countKeys[number] | "plusMinusPoints", number>>;
+export type { NbaPublicBoxStatistics } from "./nba-public-box-minutes";
 export interface NbaPublicBoxPlayer {
   readonly personId: number;
   readonly firstName: string;
@@ -52,6 +49,7 @@ export interface NbaPublicBox {
   readonly game: Omit<NbaPublicBoxExpected, "home" | "away"> & {
     readonly home: NbaPublicBoxSide;
     readonly away: NbaPublicBoxSide;
+    readonly minutesDiscrepancy?: NbaPublicBoxMinutesDiscrepancy;
   };
 }
 
@@ -59,7 +57,6 @@ const record = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && n <= 1000;
 const id = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
-const name = (s: unknown): s is string => typeof s === "string" && !!s.trim() && s.length <= 100 && !/[\p{Cc}\p{Cf}<>]/u.test(s);
 
 function utc(value: unknown): string | null {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?(?:Z|\+00:00)$/.test(value)) return null;
@@ -90,24 +87,7 @@ function gameSeconds(value: unknown): number | null {
   const [minutes, seconds] = value.split(":").map(Number);
   return minutes * 60 + seconds;
 }
-function playerStatistics(raw: Record<string, unknown>): NbaPublicBoxStatistics | null {
-  const stats = {} as Record<typeof countKeys[number] | "plusMinusPoints", number>;
-  for (const key of countKeys) {
-    const n = raw[key];
-    if (!count(n)) return null;
-    stats[key] = n;
-  }
-  const plusMinus = raw.plusMinusPoints;
-  if (typeof plusMinus !== "number" || !Number.isSafeInteger(plusMinus) || Math.abs(plusMinus) > 1000) return null;
-  stats.plusMinusPoints = plusMinus;
-  const {
-    fieldGoalsMade: fgm, fieldGoalsAttempted: fga, threePointersMade: threes,
-    threePointersAttempted: threeAttempts, freeThrowsMade: ftm, freeThrowsAttempted: fta, points,
-  } = stats;
-  return fgm <= fga && threes <= threeAttempts && threeAttempts <= fga && threes <= fgm &&
-    fgm - threes <= fga - threeAttempts && ftm <= fta && points === 2 * fgm + threes + ftm ? stats : null;
-}
-function readSide(raw: unknown, expected: ExpectedSide, playedSeconds: number, seen: Set<number>): NbaPublicBoxSide | null {
+function readSide(raw: unknown, expected: ExpectedSide, playedSeconds: number, seen: Set<number>) {
   if (!record(raw) || raw.teamId !== expected.teamId || raw.teamTricode !== expected.tricode || raw.score !== expected.score ||
       !Array.isArray(raw.periods) || raw.periods.length !== expected.periodPoints.length ||
       !raw.periods.every((p, i) => record(p) && p.period === i + 1 && p.periodType === (i < 4 ? "REGULAR" : "OVERTIME") &&
@@ -120,14 +100,14 @@ function readSide(raw: unknown, expected: ExpectedSide, playedSeconds: number, s
     if (!record(row) || !id(row.personId) || seen.has(row.personId) || !record(row.statistics)) return null;
     seen.add(row.personId);
     const time = gameSeconds(row.statistics.minutes);
-    const statistics = playerStatistics(row.statistics);
+    const statistics = readNbaPublicBoxStatistics(row.statistics);
     if (time === null || time > playedSeconds || !statistics) return null;
     if (time === 0) {
       // Do not publish roster identities or invent zero-point appearances.
       if (Object.values(statistics).some(n => n !== 0)) return null;
       continue;
     }
-    if (!name(row.firstName) || !name(row.familyName)) return null;
+    if (!isPublicBoxPlayerName(row.firstName) || !isPublicBoxPlayerName(row.familyName)) return null;
     points += statistics.points;
     seconds += time;
     players.push({
@@ -135,8 +115,11 @@ function readSide(raw: unknown, expected: ExpectedSide, playedSeconds: number, s
       secondsPlayed: time, statistics,
     });
   }
-  if (seconds !== playedSeconds * 5 || points !== expected.score) return null;
-  return { teamId: expected.teamId, tricode: expected.tricode, score: expected.score, periodPoints: [...expected.periodPoints], players };
+  if (points !== expected.score) return null;
+  const side: NbaPublicBoxSide = {
+    teamId: expected.teamId, tricode: expected.tricode, score: expected.score, periodPoints: [...expected.periodPoints], players,
+  };
+  return { side, seconds, publishedRegulationMinutes: record(raw.statistics) && raw.statistics.minutes === "240:00" };
 }
 
 /** Parse only the trusted matchup's inert NBA public JSON. Does not execute
@@ -184,10 +167,23 @@ export function parseNbaPublicBox(html: string, context: NbaPublicBoxContext): N
     const home = readSide(raw.homeTeam, homeExpected, playedSeconds, seen);
     const away = readSide(raw.awayTeam, awayExpected, playedSeconds, seen);
     if (!home || !away) return null;
+    const game = { nbaGameId, season, phase, gameDate, gameDateTimeUTC: tipoff, home: home.side, away: away.side };
+    let minutesDiscrepancy: NbaPublicBoxMinutesDiscrepancy | null = null;
+    if (home.seconds !== playedSeconds * 5 || away.seconds !== playedSeconds * 5) {
+      // Only use the explicit official team totals, not a sum or the game-clock
+      // duration masquerading as published evidence. Do not rewrite either.
+      if (overtime !== 0 || !home.publishedRegulationMinutes || !away.publishedRegulationMinutes) return null;
+      const teamSide = home.seconds === 14_401 ? "home" : "away";
+      minutesDiscrepancy = validateNbaPublicBoxMinutesDiscrepancy(game, {
+        kind: "player-total-over-team-by-one-second", teamSide, teamId: game[teamSide].teamId,
+        teamSecondsPublished: 14_400, playerSecondsTotal: 14_401,
+      });
+      if (!minutesDiscrepancy) return null;
+    }
     return {
       schemaVersion: 1, kind: "nba-public-box",
       source: { publisher: "NBA", url: sourceUrl, observedAt, htmlSha256: createHash("sha256").update(html, "utf8").digest("hex") },
-      game: { nbaGameId, season, phase, gameDate, gameDateTimeUTC: tipoff, home, away },
+      game: { ...game, ...(minutesDiscrepancy && { minutesDiscrepancy }) },
     };
   } catch {
     return null;
