@@ -3,10 +3,10 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { getTranslations } from '@/locales';
 vi.mock('server-only', () => ({}));
-const runtime = vi.hoisted(() => ({ values: [] as unknown[], cursor: 0, effects: [] as { run: () => void | (() => void); deps: unknown[] }[], locale: 'en' }));
+const runtime = vi.hoisted(() => ({ values: [] as unknown[], cursor: 0, writes: 0, effects: [] as { run: () => void | (() => void); deps: unknown[] }[], locale: 'en' }));
 vi.mock('react', async original => ({ ...await original<typeof import('react')>(), useState: (initial: unknown) => {
   const index = runtime.cursor++; if (!(index in runtime.values)) runtime.values[index] = typeof initial === 'function' ? initial() : initial;
-  return [runtime.values[index], (value: unknown) => { runtime.values[index] = typeof value === 'function' ? value(runtime.values[index]) : value; }];
+  return [runtime.values[index], (value: unknown) => { runtime.writes++; runtime.values[index] = typeof value === 'function' ? value(runtime.values[index]) : value; }];
 }, useEffect: (run: () => void | (() => void), deps: unknown[]) => runtime.effects.push({ run, deps }) }));
 vi.mock('@/components/LocaleProvider', () => ({ useLocale: () => ({ locale: runtime.locale, t: getTranslations(runtime.locale as 'en' | 'zh') }) }));
 vi.mock('@/lib/timezone', () => ({ localTz: () => 'Asia/Shanghai' }));
@@ -17,7 +17,7 @@ function render(team = 'LAL') { runtime.cursor = 0; runtime.effects = []; const 
 function elements(node: ReactNode): Record<string, unknown>[] { if (Array.isArray(node)) return node.flatMap(elements); if (!isValidElement<Record<string, unknown>>(node)) return []; return [node.props, ...elements(node.props.children as ReactNode)]; }
 const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 const effect = () => runtime.effects.find(e => e.deps.length === 5)!.run();
-beforeEach(() => { runtime.values = []; runtime.locale = 'en'; vi.useFakeTimers(); vi.setSystemTime(new Date('2026-10-03T12:00:00Z')); vi.stubGlobal('fetch', vi.fn()); });
+beforeEach(() => { runtime.values = []; runtime.writes = 0; runtime.locale = 'en'; vi.useFakeTimers(); vi.setSystemTime(new Date('2026-10-03T12:00:00Z')); vi.stubGlobal('fetch', vi.fn()); });
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 it.each(['en', 'zh'])('renders source-scoped, score-free mobile planned fixtures in %s', locale => {
   runtime.locale = locale;
@@ -61,18 +61,90 @@ it('hides old team data immediately and ignores a late superseded response', asy
   expect(elements(render('BOS').tree).length).toBeGreaterThan(0);
   expect((runtime.values[1] as { key: string }).key).toContain('BOS:');
 });
-it('aborts on unmount and does not commit a delayed JSON body', async () => {
-  let body!: (value: unknown) => void;
-  vi.mocked(fetch).mockResolvedValue({ ok: true, json: () => new Promise(resolve => { body = resolve; }) } as Response);
-  render(); runtime.effects[0].run(); render(); const cleanup = effect(); await settle();
-  if (typeof cleanup === 'function') cleanup(); body(result()); await settle();
-  expect((runtime.values[1] as { key: string }).key).toBe('');
-  expect((vi.mocked(fetch).mock.calls[0][1]?.signal as AbortSignal).aborted).toBe(true);
+it.each(['loaded', 'pending'])('ignores the first %s request after switching LAL → BOS → LAL', async first => {
+  const original = Promise.withResolvers<Response>();
+  const boston = Promise.withResolvers<Response>();
+  const refreshed = Promise.withResolvers<Response>();
+  vi.mocked(fetch)
+    .mockReturnValueOnce(original.promise)
+    .mockReturnValueOnce(boston.promise)
+    .mockReturnValueOnce(refreshed.promise);
+
+  render(); runtime.effects[0].run(); render();
+  const stopFirst = effect();
+  if (first === 'loaded') original.resolve(Response.json(result()));
+  await settle();
+  expect(render().html).toContain(first === 'loaded' ? 'href="/team/LAL"' : 'Loading published');
+
+  expect(render('BOS').html).toContain('Loading published');
+  if (typeof stopFirst === 'function') stopFirst();
+  const stopBoston = effect();
+  // Going back to the same key must not restore the previous Lakers result.
+  expect(render().html).toContain('Loading published');
+  if (typeof stopBoston === 'function') stopBoston();
+  effect();
+  const calls = vi.mocked(fetch).mock.calls;
+  expect(calls).toHaveLength(3);
+  expect(String(calls[1][0])).toContain('team=BOS');
+  expect(String(calls[2][0])).toContain('team=LAL');
+  expect(calls[0][1]?.signal?.aborted).toBe(true);
+  expect(calls[1][1]?.signal?.aborted).toBe(true);
+  expect(calls[2][1]?.signal?.aborted).toBe(false);
+
+  const writes = runtime.writes;
+  if (first === 'pending') original.resolve(Response.json(result()));
+  boston.reject(new Error('Late network failure'));
+  await settle();
+  expect(runtime.writes).toBe(writes);
+  expect(render().html).toContain('Loading published');
+  refreshed.resolve(Response.json(result()));
+  await settle();
+  expect(render().html).toContain('href="/team/LAL"');
 });
+
+it.each(['success', 'failure'])('aborts on unmount and ignores a delayed JSON %s', async outcome => {
+  const body = Promise.withResolvers<ReturnType<typeof result>>();
+  const response = Response.json(result());
+  const readBody = vi.spyOn(response, 'json').mockReturnValue(body.promise);
+  vi.mocked(fetch).mockResolvedValueOnce(response);
+  render(); runtime.effects[0].run(); render();
+  const cleanup = effect();
+  await settle();
+  expect(readBody).toHaveBeenCalledOnce();
+  const signal = vi.mocked(fetch).mock.calls[0][1]?.signal;
+  expect(signal?.aborted).toBe(false);
+
+  // Rendering the selection already records a pending key before the body resolves.
+  const pending = runtime.values[1];
+  expect(pending).toMatchObject({ key: expect.stringMatching(/^LAL:/), loading: true, view: null, error: false });
+  const writes = runtime.writes;
+  if (typeof cleanup === 'function') cleanup();
+  expect(signal?.aborted).toBe(true);
+
+  if (outcome === 'success') body.resolve(result());
+  else body.reject(new Error('Late JSON failure'));
+  await settle();
+  expect(runtime.writes).toBe(writes);
+  expect(runtime.values[1]).toBe(pending);
+});
+
 it('reports failed/malformed responses and Retry recovers', async () => {
-  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ fixtures: [] })).mockResolvedValueOnce(Response.json(result()));
-  render(); runtime.effects[0].run(); render(); effect(); await settle();
-  let current = render(); expect(current.html).toContain('could not be loaded');
-  const retry = elements(current.tree).find(node => node.children === 'Retry')!; (retry.onClick as () => void)();
-  render(); effect(); await settle(); current = render(); expect(current.html).toContain('2026-27 planned schedule');
+  const retried = Promise.withResolvers<Response>();
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ fixtures: [] })).mockReturnValueOnce(retried.promise);
+  render(); runtime.effects[0].run(); render();
+  const cleanup = effect();
+  await settle();
+  const current = render();
+  expect(current.html).toContain('could not be loaded');
+  const retry = elements(current.tree).find(node => node.children === 'Retry')!;
+  (retry.onClick as () => void)();
+  expect(render().html).toContain('Loading published');
+  if (typeof cleanup === 'function') cleanup();
+  effect();
+  await settle();
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(render().html).not.toContain('could not be loaded');
+  retried.resolve(Response.json(result()));
+  await settle();
+  expect(render().html).toContain('2026-27 planned schedule');
 });
