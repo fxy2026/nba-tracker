@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useLayoutEffect, useRef, useId, type KeyboardEvent } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, useId, type ChangeEvent, type CompositionEvent, type KeyboardEvent } from "react";
 import Link from "next/link";
 import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
@@ -23,6 +23,90 @@ function finishPress(ref: { current: ErrorPress | null }, setHeld: (value: Error
 
 const SEARCH_HISTORY_KEY = "nba-search-history";
 const MAX_HISTORY = 5;
+const SEARCH_ATTACH_EVENT = "nba-search-attach";
+type SearchComposition = { composing: boolean; imeEnter: boolean; uncertainEnd: boolean };
+
+// A parser-time guard, before this form's first interactive control. Keep
+// this literal fixed; React takes over and removes its local listeners.
+const EARLY_SEARCH_IME = `(() => {
+  const form = document.currentScript?.closest("form");
+  if (!form || typeof form.requestSubmit !== "function") return;
+  let composing = false, imeEnter = false, uncertainEnd = false, submitting = false;
+  const enter = e => e.key === "Enter" || e.code === "Enter" || e.code === "NumpadEnter" || e.keyCode === 13;
+  const start = e => {
+    if (e.isTrusted) { composing = true; uncertainEnd = false; }
+  };
+  const end = e => {
+    if (e.isTrusted) { composing = false; uncertainEnd = false; }
+    else if (composing) uncertainEnd = true;
+  };
+  const input = e => {
+    if (!e.isTrusted) return;
+    if (e.isComposing) composing = true;
+    else if (uncertainEnd) { composing = false; uncertainEnd = false; }
+  };
+  const down = e => {
+    if (!e.isTrusted || !enter(e)) return;
+    const composingKey = e.isComposing || e.keyCode === 229;
+    if (e.repeat) {
+      imeEnter = true;
+      if (!composingKey) e.preventDefault();
+      return;
+    }
+    if (uncertainEnd && !composingKey) {
+      composing = false; uncertainEnd = false;
+    }
+    imeEnter = composing || composingKey;
+  };
+  const up = e => { if (e.isTrusted && enter(e)) imeEnter = false; };
+  const blur = e => { if (e.isTrusted) imeEnter = false; };
+  const submit = e => {
+    const confirmed = submitting;
+    submitting = false;
+    if (!confirmed || composing || imeEnter) e.preventDefault();
+  };
+  const click = e => {
+    const button = e.target?.closest?.('button[type="submit"]');
+    if (button?.form !== form || e.defaultPrevented) return;
+    e.preventDefault();
+    if (!e.isTrusted) return;
+    if ((e.detail > 0 || button.matches(":focus")) && (!composing || uncertainEnd)) {
+      composing = false; uncertainEnd = false; imeEnter = false;
+    }
+    if (composing || imeEnter || submitting) return;
+    submitting = true;
+    try { form.requestSubmit(button); }
+    finally { submitting = false; }
+  };
+  const transfer = e => {
+    if (!e.detail || typeof e.detail !== "object") return;
+    e.detail.composing = composing;
+    e.detail.imeEnter = imeEnter;
+    e.detail.uncertainEnd = uncertainEnd;
+    for (const [type, listener] of listeners) form.removeEventListener(type, listener, true);
+  };
+  const listeners = [
+    ["compositionstart", start], ["compositionend", end], ["input", input],
+    ["keydown", down], ["keyup", up], ["focusout", blur], ["click", click], ["submit", submit],
+    ["nba-search-attach", transfer]
+  ];
+  for (const [type, listener] of listeners) form.addEventListener(type, listener, true);
+})();`;
+
+function isEnterKey(event: KeyboardEvent<HTMLElement>) {
+  return event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter" || event.keyCode === 13;
+}
+
+function isCompositionKey(event: KeyboardEvent<HTMLElement>) {
+  return Boolean(event.nativeEvent?.isComposing || event.keyCode === 229 || event.nativeEvent?.keyCode === 229);
+}
+
+const DIRECT_EDITS = new Set([
+  "insertText", "insertFromPaste", "insertFromDrop", "deleteByCut", "deleteByDrag",
+  "deleteContentBackward", "deleteContentForward", "deleteWordBackward", "deleteWordForward",
+  "deleteSoftLineBackward", "deleteSoftLineForward", "deleteHardLineBackward", "deleteHardLineForward",
+  "historyUndo", "historyRedo",
+]);
 
 function getSearchHistory(): string[] {
   try {
@@ -63,8 +147,10 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
   const [retry, setRetry] = useState(0);
   const [popupPosition, setPopupPosition] = useState<SelectPopupPosition | null>(null);
   const [heldErrorPress, setHeldErrorPress] = useState<ErrorPressKind | null>(null);
+  const [draft, setDraft] = useState<string | null>(null);
   const id = useId();
   const listId = `${id}-players`;
+  const formRef = useRef<HTMLFormElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -73,26 +159,78 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
   const retryButtonRef = useRef<HTMLButtonElement>(null);
   const errorPressRef = useRef<ErrorPress | null>(null);
   const requestRef = useRef<AbortController | null>(null);
+  const committedUrlQuery = useRef(initialQuery);
+  const knownFieldValue = useRef(initialQuery);
+  const finishAttachment = useRef<(() => void) | null>(null);
+  const attachmentComplete = useRef(false);
+  const heldDraft = useRef(false);
+  const composing = useRef(false);
+  const imeEnter = useRef(false);
+  const uncertainCompositionEnd = useRef(false);
   const retryInProgress = useRef(false);
   // Dismissing while a request is pending must not let its result reopen the menu.
   const allowOpen = useRef(Boolean(initialQuery));
   const limit = variant === "home" ? 8 : 30;
+  const hasDraft = draft !== null;
+  const inputValue = draft ?? query;
   const validQuery = canSearchPlayers(query);
-  const resultMenu = showDropdown && validQuery;
-  const helpMenu = focused && !showDropdown && !validQuery;
+  const resultMenu = !hasDraft && showDropdown && validQuery;
+  const helpMenu = !hasDraft && focused && !showDropdown && !validQuery;
   const showErrorPanel = resultMenu && (error || heldErrorPress !== null);
   const settledErrorPanel = showErrorPanel && !error;
   const hiddenErrorSpace = settledErrorPanel && heldErrorPress === "outside";
   const showRetry = resultMenu && error && !loading && heldErrorPress !== "retry";
   const popupOpen = (resultMenu && !showErrorPanel) || helpMenu;
 
+  useLayoutEffect(() => {
+    const existing: SearchComposition = { composing: false, imeEnter: false, uncertainEnd: false };
+    formRef.current?.dispatchEvent(new CustomEvent(SEARCH_ATTACH_EVENT, { detail: existing }));
+    if (existing.composing || existing.imeEnter || existing.uncertainEnd) {
+      composing.current = existing.composing;
+      imeEnter.current = existing.imeEnter;
+      uncertainCompositionEnd.current = existing.uncertainEnd;
+    }
+    function preserveUnobservedInput() {
+      const value = inputRef.current?.value;
+      if (typeof value !== "string" || value === knownFieldValue.current) return;
+      // HTML can accept input before React sees an edit, including between
+      // layout and the first passive effects. Treat it as unconfirmed.
+      knownFieldValue.current = value;
+      heldDraft.current = true;
+      allowOpen.current = false;
+      setDraft(value.slice(0, 100));
+    }
+    preserveUnobservedInput();
+    finishAttachment.current = preserveUnobservedInput;
+    return () => {
+      finishAttachment.current = null;
+      attachmentComplete.current = false;
+    };
+  }, []);
+
   useEffect(() => {
+    finishAttachment.current?.();
+    finishAttachment.current = null;
+    const field = inputRef.current;
+    if (!attachmentComplete.current && field && document.activeElement === field) setFocused(true);
+    attachmentComplete.current = true;
+    // An unchanged URL is not a navigation. Resetting here on mount can
+    // overwrite a native edit that React has already accepted.
+    if (initialQuery === committedUrlQuery.current) return;
+    committedUrlQuery.current = initialQuery;
+    knownFieldValue.current = initialQuery;
+    // Only a different, committed URL may replace the browser's field value.
+    if (field && field.value !== initialQuery) field.value = initialQuery;
+    heldDraft.current = false;
+    composing.current = false;
+    imeEnter.current = false;
+    uncertainCompositionEnd.current = false;
     requestRef.current?.abort();
     finishPress(errorPressRef, setHeldErrorPress);
     retryInProgress.current = false;
     allowOpen.current = Boolean(initialQuery);
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- adopt a newly committed URL query, preserving unrelated typing drafts
     setQuery(initialQuery);
+    setDraft(null);
     setResults([]);
     setSelectedIndex(-1);
     setShowDropdown(false);
@@ -100,17 +238,73 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
     setError(false);
   }, [initialQuery]);
 
-  function changeQuery(next: string) {
+  function changeQuery(next: string, hold = false) {
     finishPress(errorPressRef, setHeldErrorPress);
     requestRef.current?.abort();
     retryInProgress.current = false;
-    allowOpen.current = true;
-    setQuery(next.slice(0, 100));
+    heldDraft.current = hold;
+    allowOpen.current = !hold;
+    const value = next.slice(0, 100);
+    knownFieldValue.current = next;
+    setDraft(hold ? value : null);
+    if (!hold) setQuery(value);
     setResults([]);
     setSelectedIndex(-1);
     setShowDropdown(false);
     setLoading(false);
     setError(false);
+  }
+  function adoptUnobservedInput() {
+    const value = inputRef.current?.value;
+    if (typeof value !== "string" || value === knownFieldValue.current) return false;
+    changeQuery(value, true);
+    return true;
+  }
+
+  function fieldMatchesRenderedQuery() {
+    const value = inputRef.current?.value;
+    // Match the query captured by this render, not the latest field ref: a
+    // prior event can update that ref before an old link is removed.
+    return !heldDraft.current && (typeof value !== "string" || value === query);
+  }
+
+  function blockStaleSuggestion(event: { preventDefault(): void }, reconcile = false) {
+    if (fieldMatchesRenderedQuery()) return false;
+    event.preventDefault();
+    if (reconcile) adoptUnobservedInput();
+    return true;
+  }
+
+  function applySearchChoice(value: string) {
+    const field = inputRef.current;
+    if (field && field.value !== value) field.value = value;
+    changeQuery(value);
+    field?.focus();
+  }
+
+  function handleInputChange(event: ChangeEvent<HTMLInputElement>) {
+    const native = event.nativeEvent as InputEvent;
+    // Browser restoration and event replay can emit input after attachment too.
+    const directEdit = native?.isTrusted && document.activeElement === event.target && DIRECT_EDITS.has(native.inputType);
+    if (native?.isTrusted && native.isComposing) composing.current = true;
+    else if (directEdit && uncertainCompositionEnd.current) {
+      composing.current = false;
+      uncertainCompositionEnd.current = false;
+    }
+    changeQuery(event.target.value, composing.current || imeEnter.current || native?.isComposing || !directEdit);
+  }
+  function finishComposition(event: CompositionEvent<HTMLInputElement>) {
+    if (!event.nativeEvent.isTrusted) {
+      uncertainCompositionEnd.current = composing.current;
+      return;
+    }
+    composing.current = false;
+    uncertainCompositionEnd.current = false;
+    if (heldDraft.current && document.activeElement === event.currentTarget && event.data) {
+      // Committing an IME choice is not another search confirmation while
+      // the same composing Enter is still held.
+      changeQuery(event.currentTarget.value, imeEnter.current);
+    }
   }
   function dismiss() {
     finishPress(errorPressRef, setHeldErrorPress);
@@ -271,6 +465,10 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
     router.push(`/player/${player.id}`);
   }
   function retrySearch() {
+    if (adoptUnobservedInput() || !fieldMatchesRenderedQuery()) {
+      inputRef.current?.focus();
+      return;
+    }
     if (!showRetry || retryInProgress.current) return;
     retryInProgress.current = true;
     allowOpen.current = true;
@@ -287,19 +485,70 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
     inputRef.current?.focus();
     dismiss();
   }
+  function submitVisibleQuery() {
+    const value = inputRef.current?.value ?? inputValue;
+    const submitted = value.slice(0, 100).trim();
+    if (!canSearchPlayers(submitted)) return;
+    if (variant === "page" && submitted === initialQuery) {
+      // Next does not commit a new prop for the same URL. Confirm this draft
+      // here, without navigation or rewriting the input and its selection.
+      if (heldDraft.current || submitted !== query.trim()) changeQuery(value);
+      else if (results.length > 0) { allowOpen.current = true; setShowDropdown(true); }
+      return;
+    }
+    dismiss();
+    router.push(`/search?q=${encodeURIComponent(submitted)}`);
+  }
+  function submitFromUser() {
+    if (composing.current || imeEnter.current) return;
+    adoptUnobservedInput();
+    if (fieldMatchesRenderedQuery() && (showRetry || retryInProgress.current)) {
+      retrySearch();
+      return;
+    }
+    submitVisibleQuery();
+  }
+  function trackEnter(event: KeyboardEvent<HTMLElement>) {
+    if (!isEnterKey(event)) return false;
+    const composingKey = isCompositionKey(event);
+    if (event.repeat) {
+      // Repeats are never a new confirmation, even if composition just ended.
+      imeEnter.current = true;
+      if (!composingKey) event.preventDefault();
+      return true;
+    }
+    if (event.nativeEvent?.isTrusted && uncertainCompositionEnd.current && !composingKey) {
+      composing.current = false;
+      uncertainCompositionEnd.current = false;
+    }
+    // Let the input method handle its first key; only activation is guarded.
+    imeEnter.current = composing.current || composingKey;
+    return false;
+  }
+  function releaseEnter(event: KeyboardEvent<HTMLElement>) {
+    if (event.nativeEvent?.isTrusted && isEnterKey(event)) imeEnter.current = false;
+  }
   function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
-    if (event.nativeEvent?.isComposing || event.keyCode === 229 || event.nativeEvent?.keyCode === 229) return;
+    if (trackEnter(event) || composing.current || isCompositionKey(event)) return;
     if (event.key === "Escape") { event.preventDefault(); dismiss(); return; }
     if (event.key === "Tab") {
-      if (!showRetry || event.shiftKey) dismiss();
+      if (adoptUnobservedInput() || !showRetry || event.shiftKey) dismiss();
       return;
     }
-    if (event.key === "Enter" && (showRetry || retryInProgress.current || event.repeat)) {
+    const selecting = event.key === "ArrowDown" || event.key === "ArrowUp";
+    if ((event.key === "Enter" || selecting) && (adoptUnobservedInput() || !fieldMatchesRenderedQuery())) {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (!event.repeat && event.nativeEvent?.isTrusted) submitVisibleQuery();
+      }
+      return;
+    }
+    if (event.key === "Enter" && (showRetry || retryInProgress.current)) {
       event.preventDefault();
-      if (!event.repeat) retrySearch();
+      retrySearch();
       return;
     }
-    if ((event.key === "ArrowDown" || event.key === "ArrowUp") && results.length > 0) {
+    if (selecting && results.length > 0) {
       event.preventDefault();
       allowOpen.current = true;
       setShowDropdown(true);
@@ -316,27 +565,33 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
     const controller = new AbortController();
     requestRef.current = controller;
     let deadline: ReturnType<typeof setTimeout> | undefined;
-    if (!canSearchPlayers(query)) return () => controller.abort();
+    if (heldDraft.current || hasDraft || knownFieldValue.current !== query || !canSearchPlayers(query)) {
+      return () => controller.abort();
+    }
 
+    function invalidated() {
+      return controller.signal.aborted || requestRef.current !== controller ||
+        adoptUnobservedInput() || heldDraft.current || knownFieldValue.current !== query;
+    }
     const debounce = setTimeout(async () => {
-      if (controller.signal.aborted) return;
+      if (invalidated()) return;
       setLoading(true);
       if (!retryInProgress.current) setError(false);
       setShowDropdown(allowOpen.current);
       deadline = setTimeout(() => {
+        if (invalidated()) return;
         controller.abort();
-        if (requestRef.current === controller) {
-          retryInProgress.current = false;
-          setLoading(false);
-          setError(true);
-          setShowDropdown(allowOpen.current);
-        }
+        retryInProgress.current = false;
+        setLoading(false);
+        setError(true);
+        setShowDropdown(allowOpen.current);
       }, 8000);
       try {
         const response = await fetch(`/api/players/search?q=${encodeURIComponent(query.trim())}&limit=${limit}`, { signal: controller.signal });
+        if (invalidated()) return;
         if (!response.ok) throw new Error("Search unavailable");
         const json: { data?: unknown } = await response.json();
-        if (controller.signal.aborted) return;
+        if (invalidated()) return;
         if (!Array.isArray(json.data)) throw new Error("Invalid search response");
         if (json.data.some((row) => !isPlayerSearchResult(row))) throw new Error("Invalid player identity");
         const unique = new Set<number>();
@@ -354,13 +609,13 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
           setSearchHistory(getSearchHistory());
         }
       } catch {
-        if (!controller.signal.aborted) {
+        if (!invalidated()) {
           setError(true);
           setShowDropdown(allowOpen.current);
         }
       } finally {
         clearTimeout(deadline);
-        if (!controller.signal.aborted) {
+        if (!invalidated()) {
           retryInProgress.current = false;
           setLoading(false);
         }
@@ -371,7 +626,8 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
       clearTimeout(debounce);
       clearTimeout(deadline);
     };
-  }, [query, initialQuery, limit, retry]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- reconciliation reads only the live DOM, stable refs and state setters
+  }, [query, initialQuery, limit, retry, hasDraft]);
 
   const hasResults = resultMenu && !showErrorPanel && !loading && results.length > 0;
   const errorLabel = isZh ? "搜索暂时不可用" : "Search is temporarily unavailable";
@@ -379,18 +635,52 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
 
   return (
     <div ref={wrapperRef} className={`${styles.root} ${variant === "home" ? styles.home : ""}`} data-player-search={variant}>
-      <form role="search" aria-label={isZh ? "球员搜索" : "Player search"} onSubmit={(event) => {
+      <form ref={formRef} action="/search" method="get" role="search" aria-label={isZh ? "球员搜索" : "Player search"}
+        onKeyDownCapture={(event) => { if (event.target !== inputRef.current) trackEnter(event); }}
+        onKeyUpCapture={(event) => { if (event.target !== inputRef.current) releaseEnter(event); }}
+        onBlurCapture={(event) => { if (event.nativeEvent.isTrusted) imeEnter.current = false; }}
+        onSubmit={(event) => {
         event.preventDefault();
-        if (retryInProgress.current) return;
-        if (showRetry) { retrySearch(); return; }
-        if (validQuery) { dismiss(); router.push(`/search?q=${encodeURIComponent(query.trim())}`); }
+        // requestSubmit() can produce a trusted submit event without a user
+        // gesture. A held draft requires the Enter or search button path.
+        if (!event.nativeEvent?.isTrusted || composing.current || imeEnter.current ||
+            adoptUnobservedInput() || heldDraft.current) return;
+        submitFromUser();
       }}>
+        <script dangerouslySetInnerHTML={{ __html: EARLY_SEARCH_IME }} />
         <div className={styles.field}>
-          <Search size={20} aria-hidden="true" className={styles.icon} />
+          <button type="submit" aria-label={isZh ? "提交搜索" : "Submit search"}
+            className="absolute left-0 top-1/2 z-[1] flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-lg text-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
+            onClick={(event) => {
+              const cancelled = event.defaultPrevented;
+              event.preventDefault();
+              if (cancelled || !event.nativeEvent.isTrusted) return;
+              const explicit = event.detail > 0 || event.currentTarget.matches(":focus");
+              if (explicit && (!composing.current || uncertainCompositionEnd.current)) {
+                composing.current = false;
+                uncertainCompositionEnd.current = false;
+                imeEnter.current = false;
+              }
+              submitFromUser();
+            }}>
+            <Search size={20} aria-hidden="true" />
+          </button>
           <input
-            ref={inputRef} type="search" role="combobox" autoComplete="off" spellCheck={false}
-            value={query} maxLength={100} onChange={(event) => changeQuery(event.target.value)} onKeyDown={handleKeyDown}
-            onFocus={() => { allowOpen.current = true; setFocused(true); if (canSearchPlayers(query)) setShowDropdown(true); }}
+            ref={inputRef} name="q" type="search" enterKeyHint="search" role="combobox" autoComplete="off" spellCheck={false}
+            // Let native input survive hydration and React's event replay. Synchronize only intentional changes.
+            defaultValue={initialQuery} maxLength={100} onChange={handleInputChange} onKeyDown={handleKeyDown}
+            onCompositionStart={(event) => {
+              if (event.nativeEvent.isTrusted) { composing.current = true; uncertainCompositionEnd.current = false; }
+            }} onCompositionEnd={finishComposition}
+            onKeyUp={releaseEnter}
+            onFocus={() => {
+              // An early focus can be replayed while the static HTML is still attaching.
+              if (!attachmentComplete.current) return;
+              setFocused(true);
+              if (adoptUnobservedInput() || !fieldMatchesRenderedQuery()) return;
+              allowOpen.current = true;
+              if (validQuery) setShowDropdown(true);
+            }}
             placeholder={isZh ? "球员姓名 / NBA ID" : "Player name or NBA ID"}
             aria-label={isZh ? "搜索球员姓名或 NBA ID" : "Search player name or NBA ID"}
             aria-autocomplete="list" aria-haspopup="listbox" aria-expanded={Boolean(hasResults)}
@@ -398,7 +688,7 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
             aria-activedescendant={hasResults && selectedIndex >= 0 ? `${listId}-${results[selectedIndex]?.id}` : undefined}
             aria-describedby={`${id}-hint`} className={styles.input} autoFocus={autoFocus}
           />
-          {query && <button type="button" aria-label={isZh ? "清空搜索" : "Clear search"} onClick={() => { changeQuery(""); inputRef.current?.focus(); }} onKeyDown={handleErrorControlKeyDown} className={styles.clear}><X size={17} aria-hidden="true" /></button>}
+          {inputValue && <button type="button" aria-label={isZh ? "清空搜索" : "Clear search"} onClick={() => applySearchChoice("")} onKeyDown={handleErrorControlKeyDown} className={styles.clear}><X size={17} aria-hidden="true" /></button>}
         </div>
       </form>
       <span id={`${id}-hint`} className="sr-only">{isZh ? "支持中英文姓名、昵称和 NBA ID。使用上下方向键选择，回车打开，Esc 关闭。" : "Search names, known aliases or NBA IDs. Use arrow keys to choose, Enter to open, Escape to close."}</span>
@@ -422,7 +712,7 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
       </div>}
       {helpMenu && typeof document !== "undefined" && createPortal(<div ref={popupRef} className={styles.popup} style={popupPosition ?? { visibility: "hidden" }}>
         <div className={styles.hint}><strong>{isZh ? "从名字或球员 ID 开始" : "Start with a name or player ID"}</strong>{isZh ? "例如 Curry、乔丹、2544" : "Try Curry, Michael Jordan, or 2544"}</div>
-        {searchHistory.length > 0 && !query && <><div className={styles.caption}>{isZh ? "最近搜索" : "Recent searches"}</div>{searchHistory.map((item) => <button key={item} type="button" className={styles.history} onMouseDown={(event) => event.preventDefault()} onClick={() => { changeQuery(item); inputRef.current?.focus(); }}>{item}</button>)}</>}
+        {searchHistory.length > 0 && !query && <><div className={styles.caption}>{isZh ? "最近搜索" : "Recent searches"}</div>{searchHistory.map((item) => <button key={item} type="button" className={styles.history} onMouseDown={(event) => event.preventDefault()} onClick={() => applySearchChoice(item)}>{item}</button>)}</>}
       </div>, document.body)}
       {resultMenu && !showErrorPanel && typeof document !== "undefined" && createPortal(<div ref={popupRef} className={styles.popup} style={popupPosition ?? { visibility: "hidden" }} data-player-search-popup="true">
         {loading ? <div className={`${styles.hint} flex items-center gap-2`}><LoaderCircle size={16} className="animate-spin" aria-hidden="true" />{status}</div>
@@ -435,7 +725,14 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
                 const years = player.sourceYears ? `${player.sourceYears.from}${player.sourceYears.from === player.sourceYears.to ? "" : `–${player.sourceYears.to}`} · ${isZh ? "NBA 赛季起始年" : "NBA season starts"}` : null;
                 const source = player.indexProvenance ? playerIndexLabel(player.indexProvenance, locale) : player.shotCoverage ? `${player.shotCoverage.firstSeason}–${player.shotCoverage.lastSeason} · ${isZh ? "投篮档案" : "shot archive"}` : (isZh ? "NBA 球员名录" : "NBA player index");
                 return <Link key={player.id} id={`${listId}-${player.id}`} href={`/player/${player.id}`} prefetch={false} role="option" aria-selected={index === selectedIndex} tabIndex={-1}
-                  onClick={dismiss} onPointerMove={(event) => { if (event.pointerType === "mouse") setSelectedIndex(index); }}
+                  onClick={(event) => { if (!blockStaleSuggestion(event, true)) dismiss(); }}
+                  onAuxClick={(event) => { if (event.button === 1) blockStaleSuggestion(event, true); }}
+                  onContextMenu={(event) => { blockStaleSuggestion(event); }}
+                  onDragStart={(event) => { blockStaleSuggestion(event); }}
+                  onPointerMove={(event) => {
+                    // Hover may select a current result, but must not evict an old hit target.
+                    if (event.pointerType === "mouse" && fieldMatchesRenderedQuery()) setSelectedIndex(index);
+                  }}
                   onPointerDown={(event) => { if (event.pointerType === "mouse") event.preventDefault(); }}
                   className={styles.option} data-active={index === selectedIndex || undefined}>
                   <span className={styles.avatar} aria-hidden="true"><UserRound size={17} /></span>
