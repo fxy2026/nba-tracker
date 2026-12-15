@@ -11,6 +11,9 @@ import { ICONIC_SEASONS, findIconicSeason } from "./iconicSeasons";
 import { getAccolades } from "./playerAccolades";
 import { buildPlayerIdentityDirectory, parsePlayerId, searchPlayerIdentities } from "./player-identity";
 import type { PlayerIndexSnapshot } from "./api";
+import * as playerIndex from "./api";
+import * as searchText from "./player-search-text";
+import { GET } from "@/app/api/players/search/route";
 vi.mock("server-only", () => ({}));
 import { OFFICIAL_PLAYER_IDENTITIES, parseOfficialPlayerRegistry } from "./official-player-registry";
 import { getPlayerIdentityDirectory, resolvePlayerIdentity } from "./player-identity-server";
@@ -20,6 +23,87 @@ import * as historicalModule from "./historical-shot-archive";
 const snapshot = { players: archive.resultSets[0].rowSet.map(r => ({ personId: r[0], firstName: r[2], lastName: r[1], teamCity: r[7], teamName: r[8], teamAbbr: r[9], position: r[11] })), provenance: { source: "bundled-archive", season: "2025-26", stale: true, retrievedAt: null } } as PlayerIndexSnapshot;
 let directory: Awaited<ReturnType<typeof getPlayerIdentityDirectory>>;
 beforeAll(async () => { directory = await getPlayerIdentityDirectory(snapshot); });
+const lookup = (query: string) => GET(new Request("https://example.test/api/players/search?q=" + encodeURIComponent(query)));
+
+describe("server-side player search directory", () => {
+  it("prepares text only for search and does not normalize every name again on a second query", async () => {
+    const index = vi.spyOn(playerIndex, "getBundledPlayerIndexSnapshot").mockReturnValue({ ...snapshot });
+    const normalization = vi.spyOn(searchText, "normalizePlayerSearchText");
+    try {
+      const player = await resolvePlayerIdentity("201939");
+      expect(player?.name).toBe("Stephen Curry");
+      expect(normalization).not.toHaveBeenCalled();
+      const first = await lookup("Steph");
+      expect(first.status).toBe(200);
+      expect((await first.json()).data[0]?.id).toBe(201939);
+      expect(normalization.mock.calls.some(([value]) => value === "Stephen Curry")).toBe(true);
+      normalization.mockClear();
+
+      const second = await lookup("Jokic");
+      expect(second.status).toBe(200);
+      expect(second.headers.get("Cache-Control")).toBe("public, s-maxage=300, stale-while-revalidate=3600");
+      expect((await second.json()).data[0]?.id).toBe(203999);
+      expect(normalization).toHaveBeenCalledWith("Jokic");
+      expect(normalization.mock.calls.some(([value]) => value === "Stephen Curry")).toBe(false);
+    } finally {
+      normalization.mockRestore();
+      index.mockRestore();
+    }
+  });
+
+  it("serves replacement snapshots without retaining old name or team matches", async () => {
+    const player = snapshot.players.find(row => row.personId === 201939)!;
+    const prior = { ...snapshot, players: [{ ...player, firstName: "Index", lastName: "Before Fixture", teamName: "First Marker" }] };
+    const next = { ...snapshot, players: [{ ...player, firstName: "Index", lastName: "After Fixture", teamName: "Second Marker" }] };
+    const index = vi.spyOn(playerIndex, "getBundledPlayerIndexSnapshot").mockReturnValue(prior);
+    try {
+      for (const query of ["Before Fixture", "First Marker"]) {
+        const response = await lookup(query);
+        expect(response.status).toBe(200);
+        expect((await response.json()).data.map((row: { id: number }) => row.id)).toEqual([201939]);
+      }
+      index.mockReturnValue(next);
+      for (const query of ["Before Fixture", "First Marker"]) {
+        expect(await (await lookup(query)).json()).toEqual({ data: [] });
+      }
+      for (const query of ["After Fixture", "Second Marker"]) {
+        const response = await lookup(query);
+        expect(response.status).toBe(200);
+        expect((await response.json()).data[0]).toMatchObject({ id: 201939, name: "Index After Fixture" });
+      }
+    } finally { index.mockRestore(); }
+  });
+
+  it("returns a degraded searchable directory, then restores coverage once the local shot catalog recovers", async () => {
+    const index = vi.spyOn(playerIndex, "getBundledPlayerIndexSnapshot").mockReturnValue({ ...snapshot });
+    const historical = vi.spyOn(historicalModule, "getHistoricalShotPlayers").mockRejectedValueOnce(new Error("archive unavailable"));
+    try {
+      const first = await lookup("201939");
+      expect(first.status).toBe(200);
+      expect((await first.json()).data[0]).toMatchObject({ id: 201939, shotArchiveStatus: "error", shotCoverage: null });
+      const second = await lookup("201939");
+      expect(second.status).toBe(200);
+      const row = (await second.json()).data[0];
+      expect(row).toMatchObject({ id: 201939, shotCoverage: { firstSeason: "2009-10" } });
+      expect(row).not.toHaveProperty("shotArchiveStatus");
+      expect(row.sources).toContain("historical-shots");
+      expect(historical).toHaveBeenCalledTimes(2);
+    } finally {
+      historical.mockRestore();
+      index.mockRestore();
+    }
+  });
+
+  it("still reads the latest names, aliases and teams from arbitrary mutable inputs", () => {
+    const player = { ...directory.find(row => row.id === 201939)!, name: "First Marker", aliases: ["Old Alias"], teamLabel: "Old Club" };
+    const rows = [player];
+    for (const term of ["First Marker", "Old Alias", "Old Club"]) expect(searchPlayerIdentities(rows, term)).toEqual([player]);
+    Object.assign(player, { name: "Second Marker", aliases: ["New Alias"], teamLabel: "New Club" });
+    for (const term of ["First Marker", "Old Alias", "Old Club"]) expect(searchPlayerIdentities(rows, term)).toEqual([]);
+    for (const term of ["Second Marker", "New Alias", "New Club"]) expect(searchPlayerIdentities(rows, term)).toEqual([player]);
+  });
+});
+
 describe("canonical all-player identities", () => {
   it("resolves all 5,238 official IDs and every 2,840 shot ID without duplicate profiles", async () => {
     expect(directory).toHaveLength(5238);
