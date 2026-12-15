@@ -90,6 +90,8 @@ let storage: Map<string, string>;
 let writeHistory: ReturnType<typeof vi.fn>;
 const listeners = new Map<string, Set<(e: unknown) => void>>();
 let pointerHit: unknown;
+let nativeInput: { value: string; focus: () => void } | null;
+let typingTarget: typeof nativeInput;
 
 function nodes(node: ReactNode): ReactElement<Record<string, unknown>>[] {
   if (Array.isArray(node)) return node.flatMap(nodes);
@@ -97,7 +99,7 @@ function nodes(node: ReactNode): ReactElement<Record<string, unknown>>[] {
   return [node as ReactElement<Record<string, unknown>>, ...nodes(node.props.children)];
 }
 const input = () => nodes(tree).find(n => n.type === 'input')!;
-const query = () => input().props.value;
+const query = () => nativeInput?.value;
 const links = () => nodes(tree).filter(n => typeof n.props.href === 'string');
 const destinations = () => links().map(n => n.props.href);
 const loading = () => nodes(tree).some(n => String(n.props.className).includes('animate-spin'));
@@ -106,6 +108,15 @@ function flush() {
     if (renders > 40) throw new Error('Effects did not settle');
     runtime.dirty = false; runtime.cursor = 0; runtime.effects = []; runtime.portals = [];
     tree = SearchInput({ initialQuery: committedQuery, variant });
+    const field = input().props;
+    if (!nativeInput) {
+      const initial = field.defaultValue ?? field.value;
+      nativeInput = { value: typeof initial === 'string' ? initial : '', focus: () => {} };
+      (field.ref as { current: typeof nativeInput }).current = nativeInput;
+    }
+    // Commit controlled props in the older component, but let the same
+    // mock node own its value when given an uncontrolled initial value.
+    if (typeof field.value === 'string') nativeInput.value = field.value;
     const effects = runtime.effects;
     for (const pending of effects) pending.old?.cleanup?.();
     for (const pending of effects) {
@@ -124,7 +135,19 @@ function navigate(value: string) { history.splice(historyIndex + 1); history.pus
 function back() { expect(historyIndex).toBeGreaterThan(0); moveTo(history[--historyIndex]); }
 function forward() { expect(historyIndex).toBeLessThan(history.length - 1); moveTo(history[++historyIndex]); }
 function mount(value = '') { history = [value]; historyIndex = 0; moveTo(value); }
-function type(value: string) { (input().props.onChange as (e: unknown) => void)({ target: { value } }); flush(); }
+function type(value: string) {
+  if (!nativeInput) throw new Error('Input is not mounted');
+  nativeInput.value = value;
+  // Model focus during typing without changing the separate outside-pointer fixture.
+  typingTarget = nativeInput;
+  try {
+    (input().props.onChange as (e: unknown) => void)({
+      target: nativeInput, currentTarget: nativeInput,
+      nativeEvent: { isTrusted: true, inputType: 'insertText', isComposing: false },
+    });
+  } finally { typingTarget = null; }
+  flush();
+}
 function clear() {
   const button = nodes(tree).find(n => n.type === 'button' && n.props['aria-label'] === 'Clear search')!;
   (button.props.onClick as () => void)(); flush();
@@ -133,7 +156,8 @@ function key(value: string, options: { shiftKey?: boolean; repeat?: boolean } = 
 const retryButton = () => nodes(tree).find(n => n.type === 'button' && n.props.children === 'Try again');
 function focusInputSpy() {
   const focus = vi.fn(() => (input().props.onFocus as () => void)());
-  (input().props.ref as { current: unknown }).current = { focus };
+  if (!nativeInput) throw new Error('Input is not mounted');
+  nativeInput.focus = focus;
   return focus;
 }
 function retryClick() {
@@ -154,13 +178,13 @@ function replayEffects() {
 }
 
 beforeEach(() => {
-  runtime.hooks = []; runtime.cursor = 0; runtime.effects = []; runtime.dirty = true;
+  runtime.hooks = []; runtime.cursor = 0; runtime.effects = []; runtime.dirty = true; nativeInput = null; typingTarget = null;
   runtime.mounted = true; runtime.lateSetters = 0; committedQuery = ''; variant = 'page'; listeners.clear(); pointerHit = null;
   vi.useFakeTimers();
   storage = new Map();
   writeHistory = vi.fn();
   vi.stubGlobal('window', { location: { get href() { return url.href; }, set href(value: string) { url = new URL(value, url); } }, history: { replaceState: writeHistory, pushState: writeHistory } });
-  vi.stubGlobal('document', { body: {}, elementFromPoint: () => pointerHit, addEventListener: (name: string, fn: (e: unknown) => void) => { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name)!.add(fn); }, removeEventListener: (name: string, fn: (e: unknown) => void) => listeners.get(name)?.delete(fn) });
+  vi.stubGlobal('document', { body: {}, get activeElement() { return typingTarget; }, elementFromPoint: () => pointerHit, addEventListener: (name: string, fn: (e: unknown) => void) => { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name)!.add(fn); }, removeEventListener: (name: string, fn: (e: unknown) => void) => listeners.get(name)?.delete(fn) });
   vi.stubGlobal('localStorage', { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) });
   fetcher = vi.fn(async (request: string) => response(new URL(request, 'https://example.test').searchParams.get('q') === 'Curry' ? [curry] : [lebron]));
   vi.stubGlobal('fetch', fetcher);
@@ -361,7 +385,7 @@ describe('homepage player search keyboard, disclosure and errors', () => {
   it('form submission keeps the dedicated search page for a query without a selected player', async () => {
     variant = 'home'; mount(); type('Michael Jordan');
     const form = nodes(tree).find(n => n.type === 'form')!; const preventDefault = vi.fn();
-    (form.props.onSubmit as (event: unknown) => void)({ preventDefault }); flush();
+    (form.props.onSubmit as (event: unknown) => void)({ preventDefault, nativeEvent: { isTrusted: true } }); flush();
     expect(preventDefault).toHaveBeenCalledTimes(1); expect(url.pathname).toBe('/search'); expect(url.searchParams.get('q')).toBe('Michael Jordan');
   });
 });
@@ -396,7 +420,7 @@ describe('SearchInput keyboard error recovery', () => {
     expect(loading()).toBe(true);
     expect(key('Enter', { repeat: true })).toHaveBeenCalledTimes(1);
     const form = nodes(tree).find(n => n.type === 'form')!;
-    (form.props.onSubmit as (event: unknown) => void)({ preventDefault: vi.fn() }); flush();
+    (form.props.onSubmit as (event: unknown) => void)({ preventDefault: vi.fn(), nativeEvent: { isTrusted: true } }); flush();
     expect(url.href).toBe(before);
     await advance();
     expect(fetcher.mock.calls.map(([path]) => path)).toEqual([
