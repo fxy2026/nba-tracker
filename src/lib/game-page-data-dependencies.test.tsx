@@ -1,9 +1,10 @@
 import { isValidElement, Suspense, type ReactElement, type ReactNode } from "react";
 import { PassThrough } from "node:stream";
-import { renderToPipeableStream } from "react-dom/server";
+import { renderToPipeableStream, renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import schedule from "@/data/schedule-2025-26.json";
 import type { BoxScore, PlayerInfo, ScheduleGame } from "./api";
+import { getScheduleDayView } from "./schedule-navigation";
 import { EMPTY_PLAY_BY_PLAY, type GamePlayByPlay } from "./game-play-by-play";
 import GameLeaders from "@/app/game/[id]/_components/GameLeaders";
 import BoxScoreSection from "@/app/game/[id]/_components/BoxScoreSection";
@@ -13,6 +14,7 @@ import WithPlayByPlay from "@/app/game/[id]/_components/WithPlayByPlay";
 import WithPlayerInfo from "@/app/game/[id]/_components/WithPlayerInfo";
 import GameHero from "@/app/game/[id]/_components/GameHero";
 import VerifiedShotChartSection from "@/app/game/[id]/_components/VerifiedShotChartSection";
+import RelatedPages from "@/components/RelatedPages";
 import ReportedScoreSequence from "@/app/game/[id]/_components/ReportedScoreSequence";
 
 const mocks = vi.hoisted(() => ({ box: vi.fn(), index: vi.fn(), schedule: vi.fn(), pbp: vi.fn() }));
@@ -48,14 +50,14 @@ function elements(node: ReactNode, component: unknown): ReactElement<Props>[] {
     ...elements(node.props.fallback, component),
   ];
 }
-function box(status: number): BoxScore {
+function box(status: number, fixture = game): BoxScore {
   return {
-    gameId: id, gameCode: game.gameCode, gameStatus: status,
+    gameId: fixture.gameId, gameCode: fixture.gameCode, gameStatus: status,
     gameStatusText: status === 3 ? "Final" : status === 2 ? "Q1" : "Scheduled",
-    gameTimeUTC: game.gameDateTimeUTC,
+    gameTimeUTC: fixture.gameDateTimeUTC,
     arena: { arenaName: "Little Caesars Arena", arenaCity: "Detroit" },
-    homeTeam: { ...game.homeTeam, players: [], periods: [], statistics: {} },
-    awayTeam: { ...game.awayTeam, players: [], periods: [], statistics: {} },
+    homeTeam: { ...fixture.homeTeam, players: [], periods: [], statistics: {} },
+    awayTeam: { ...fixture.awayTeam, players: [], periods: [], statistics: {} },
   };
 }
 function deferred<T>() {
@@ -243,5 +245,54 @@ describe("game page request dependencies", () => {
     } finally {
       stream.abort();
     }
+  });
+});
+
+describe("game-day return navigation", () => {
+  const finals = schedule.dates.flatMap(day => day.games)
+    .find(game => game.gameId === "0042500405")! as ScheduleGame;
+
+  const dateHrefs = (tree: ReactNode): string[] => {
+    const html = renderToStaticMarkup(elements(tree, RelatedPages)[0]);
+    expect(html).toContain("Other games that day");
+    return html.match(/href="\/\?date=[^"]+"/g) ?? [];
+  };
+
+  it.each([
+    ["box score", "Asia/Singapore", "2026-06-14"],
+    ["schedule only", "Asia/Singapore", "2026-06-14"],
+    ["box score", "America/New_York", "2026-06-13"],
+    ["schedule only", "America/New_York", "2026-06-13"],
+  ])("returns a %s game to %s's %s", async (source, tz, date) => {
+    if (source === "box score") mocks.box.mockResolvedValue(box(3, finals));
+    const page = await GamePage({
+      params: Promise.resolve({ id: finals.gameId }),
+      searchParams: Promise.resolve({ tz }),
+    });
+    expect(dateHrefs(page)).toEqual([`href="/?date=${date}&amp;tz=${encodeURIComponent(tz)}"`]);
+    expect(getScheduleDayView(schedule.dates, date, tz).games.map(game => game.gameId)).toContain(finals.gameId);
+    expect(mocks.box).toHaveBeenCalledTimes(1);
+    expect(mocks.schedule).toHaveBeenCalledTimes(source === "schedule only" ? 1 : 0);
+  });
+
+  it.each([
+    { tz: undefined },
+    { tz: "bad-zone" },
+    { tz: ["America/New_York", "Asia/Singapore"] },
+  ])("uses a source-date href on the server with no usable explicit zone ($tz)", async ({ tz }) => {
+    const page = await GamePage({
+      params: Promise.resolve({ id: finals.gameId }),
+      searchParams: Promise.resolve({ tz }),
+    });
+    expect(dateHrefs(page)).toEqual(['href="/?date=2026-06-13"']);
+  });
+
+  it("retains the source date and selected zone if the tipoff is invalid", async () => {
+    mocks.box.mockResolvedValue(box(3, { ...finals, gameDateTimeUTC: "2026-02-30T00:30:00Z" }));
+    const page = await GamePage({
+      params: Promise.resolve({ id: finals.gameId }),
+      searchParams: Promise.resolve({ tz: "Asia/Singapore" }),
+    });
+    expect(dateHrefs(page)).toEqual(['href="/?date=2026-06-13&amp;tz=Asia%2FSingapore"']);
   });
 });

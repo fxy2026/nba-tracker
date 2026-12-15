@@ -2,6 +2,7 @@
 
 import { memo, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { gameDetailUrl } from "@/lib/date-navigation";
 import { ChevronDown } from "lucide-react";
 import type { GameLeader, ScheduleGame } from "@/lib/nba-contracts";
 import { getGameStatusDisplay } from "@/lib/nba-display";
@@ -86,9 +87,10 @@ interface GameCardProps {
   game: ScheduleGame;
   stale?: boolean;
   observedAt?: number;
+  timeZone?: string;
 }
 
-export default memo(function GameCard({ game, stale = false, observedAt }: GameCardProps) {
+export default memo(function GameCard({ game, stale = false, observedAt, timeZone }: GameCardProps) {
   const { t, locale } = useLocale();
   const isZh = locale === "zh";
   const wasLive = game.gameStatus === 2;
@@ -135,7 +137,8 @@ export default memo(function GameCard({ game, stale = false, observedAt }: GameC
       {/* Stretched link: the whole tile navigates to the game page, while
           interactive children (expand toggle, player links) sit above it at
           z-[2] — avoids invalid nested anchors. */}
-      <Link href={`/game/${game.gameId}`} aria-label={ariaLabel} className="absolute inset-0 z-[1]" />
+      <Link href={gameDetailUrl(game.gameId, timeZone)} prefetch={timeZone ? false : undefined}
+        aria-label={ariaLabel} className="absolute inset-0 z-[1]" />
       {/* Decorative team-logo watermarks — 80×80 (down from 140×140) and
           CSS background-image. Smaller than the score text and 48px main
           logos, so the LCP candidate shifts away from these to actual

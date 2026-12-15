@@ -15,7 +15,8 @@ import TeamCompare from "@/components/TeamCompare";
 import GameAutoRefresh from "@/components/GameAutoRefresh";
 import Breadcrumbs from "@/components/Breadcrumbs";
 import RecentVisitTracker from "@/components/RecentVisitTracker";
-import RelatedPages from "@/components/RelatedPages";
+import RelatedPages, { type RelatedPage } from "@/components/RelatedPages";
+import { explicitTimeZone, gameDayInZone, gameDetailUrl, homeDateUrl } from "@/lib/date-navigation";
 import EmptyState from "@/components/EmptyState";
 import { Users, GitCompareArrows, Trophy, Calendar, Crown, Clock } from "lucide-react";
 import { getLocale } from "@/lib/locale";
@@ -56,6 +57,18 @@ import ScoringFlowSection from "./_components/ScoringFlowSection";
 
 interface PageProps {
   params: Promise<{ id: string }>;
+  searchParams?: Promise<{ tz?: string | string[] }>;
+}
+
+function gameDayRelatedPage(tipoff: string, sourceDate: string, timeZone: string | undefined, isZh: boolean): RelatedPage {
+  const date = timeZone && gameDayInZone(tipoff, timeZone);
+  return {
+    href: homeDateUrl(date || sourceDate, timeZone),
+    localDayAt: timeZone ? undefined : tipoff,
+    prefetch: false,
+    label: isZh ? "当天其他比赛" : "Other games that day",
+    icon: Calendar,
+  };
 }
 
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
@@ -119,10 +132,11 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
   };
 }
 
-export default async function GamePage({ params }: PageProps) {
-  const { id: requestedId } = await params;
+export default async function GamePage({ params, searchParams }: PageProps) {
+  const [{ id: requestedId }, query] = await Promise.all([params, searchParams]);
+  const timeZone = explicitTimeZone(typeof query?.tz === "string" ? query.tz : undefined);
   const id = resolveArchiveGameId(requestedId);
-  if (id !== requestedId) permanentRedirect(`/game/${id}`);
+  if (id !== requestedId) permanentRedirect(gameDetailUrl(id, timeZone));
   const locale = await getLocale();
   const t = getTranslations(locale);
 
@@ -254,7 +268,7 @@ export default async function GamePage({ params }: PageProps) {
               { href: `/team/${sg.awayTeam.teamTricode}`, label: `${sg.awayTeam.teamTricode} ${isZh ? "球队主页" : "team page"}`, icon: Users },
               ...(sgPlayoffs ? [{ href: `/series/${sg.gameId.slice(0, 9)}`, label: isZh ? "整个系列赛" : "Full series", icon: Trophy }] : []),
               { href: `/h2h?t1=${sg.homeTeam.teamTricode}&t2=${sg.awayTeam.teamTricode}`, label: isZh ? "历史交锋" : "Head-to-head", icon: GitCompareArrows },
-              { href: `/?date=${sgDate}`, label: isZh ? "当天其他比赛" : "Other games that day", icon: Calendar },
+              gameDayRelatedPage(sg.gameDateTimeUTC, sgDate, timeZone, isZh),
             ]}
           />
         </div>
@@ -315,7 +329,7 @@ export default async function GamePage({ params }: PageProps) {
     { href: `/team/${boxScore.awayTeam.teamTricode}`, label: `${boxScore.awayTeam.teamTricode} ${isZh ? "球队主页" : "team page"}`, icon: Users },
     { href: `/h2h?t1=${boxScore.homeTeam.teamTricode}&t2=${boxScore.awayTeam.teamTricode}`, label: isZh ? "历史交锋" : "Head-to-head", icon: GitCompareArrows },
     ...(isPlayoffs ? [{ href: `/series/${seriesId}`, label: isZh ? "整个系列赛" : "Full series", icon: Trophy }] : []),
-    { href: `/?date=${backDate}`, label: isZh ? "当天其他比赛" : "Other games that day", icon: Calendar },
+    gameDayRelatedPage(boxScore.gameTimeUTC, backDate, timeZone, isZh),
     { href: "/records", label: isZh ? "赛季纪录" : "Season records", icon: Crown },
   ];
 
