@@ -1,0 +1,159 @@
+import type { NbaPublicBox, NbaPublicBoxPlayer, NbaPublicBoxSide } from "@/lib/nba-public-box";
+import type { NbaPublicFinal } from "@/lib/nba-public-finals";
+import type { OfficialFinalsDayView, OfficialFinalsGameView, OfficialFinalsSource } from "@/lib/official-finals-view";
+import { currentSeason } from "@/lib/constants";
+import { TEAM_META } from "@/lib/teams";
+import { createZonedCalendarDate } from "@/lib/zoned-calendar-date";
+import { OfficialDisclosure, fetchOfficial } from "./OfficialFinalsPanel";
+
+const et = createZonedCalendarDate("America/New_York");
+const dayUrl = (date: string) => "https://www.nba.com/games?date=" + date;
+const count = (value: number) => Number.isSafeInteger(value) && value >= 0 && value <= 1000;
+const validTime = (value: string) => typeof value === "string" && Number.isFinite(Date.parse(value)) &&
+  new Date(value).toISOString().replace(".000Z", "Z") === value.replace(".000Z", "Z");
+const validSource = (source: OfficialFinalsSource, url: string) =>
+  source?.publisher === "NBA" && source.url === url && validTime(source.observedAt);
+
+type Side = NbaPublicFinal["home"];
+function validSide(team: Side) {
+  return typeof team?.tricode === "string" && Object.hasOwn(TEAM_META, team.tricode) &&
+    team.teamId === TEAM_META[team.tricode].teamId && count(team.score) &&
+    Array.isArray(team.periodPoints) && team.periodPoints.length >= 4 && team.periodPoints.length <= 20 &&
+    team.periodPoints.every(count) && team.periodPoints.reduce((sum, points) => sum + points, 0) === team.score;
+}
+
+function validFinal(game: NbaPublicFinal, date: string, observedAt: string) {
+  if (game?.gameDate !== date || game.phase !== "regular" || !validTime(game.gameDateTimeUTC) ||
+      et(game.gameDateTimeUTC) !== date || game.season !== currentSeason(new Date(date + "T12:00:00Z")) ||
+      typeof game.nbaGameId !== "string" || !/^002\d{7}$/.test(game.nbaGameId) ||
+      game.nbaGameId.slice(3, 5) !== game.season.slice(2, 4) || !Number(game.nbaGameId.slice(5))) return false;
+  const { home, away } = game;
+  if (!validSide(home) || !validSide(away) || home.teamId === away.teamId || home.score === away.score ||
+      home.periodPoints.length !== away.periodPoints.length) return false;
+  const periods = home.periodPoints.length;
+  for (let n = 4; n < periods; n++) {
+    const subtotal = (team: Side) => team.periodPoints.slice(0, n).reduce((sum, points) => sum + points, 0);
+    if (subtotal(home) !== subtotal(away)) return false;
+  }
+  return Date.parse(observedAt) - Date.parse(game.gameDateTimeUTC) >= (48 + (periods - 4) * 5) * 60000;
+}
+
+/** Keep a revised or mismatched response separate from the selected snapshot.
+ * UTC text with and without ".000" may denote the same instant. */
+function matches(game: NbaPublicFinal | NbaPublicBox["game"], selected: NbaPublicFinal) {
+  const same = (a: Side | NbaPublicBoxSide, b: Side) => a?.teamId === b.teamId && a.tricode === b.tricode &&
+    a.score === b.score && Array.isArray(a.periodPoints) && a.periodPoints.length === b.periodPoints.length &&
+    a.periodPoints.every((n, i) => n === b.periodPoints[i]);
+  return game?.nbaGameId === selected.nbaGameId && game.gameDate === selected.gameDate &&
+    game.phase === selected.phase && game.season === selected.season && validTime(game.gameDateTimeUTC) &&
+    Date.parse(game.gameDateTimeUTC) === Date.parse(selected.gameDateTimeUTC) &&
+    same(game.away, selected.away) && same(game.home, selected.home);
+}
+
+function validPlayers(team: NbaPublicBoxSide, seen: Set<number>) {
+  if (!Array.isArray(team.players) || team.players.length < 5 || team.players.length > 30) return false;
+  const duration = 60 * (48 + 5 * (team.periodPoints.length - 4));
+  let seconds = 0, points = 0;
+  for (const row of team.players) {
+    if (!Number.isSafeInteger(row?.personId) || row.personId <= 0 || seen.has(row.personId) ||
+        ![row.firstName, row.familyName].every(name => typeof name === "string" && name.trim() && name.length <= 100) ||
+        !Number.isSafeInteger(row.secondsPlayed) || row.secondsPlayed <= 0 || row.secondsPlayed > duration ||
+        !row.statistics || ![row.statistics.points, row.statistics.assists, row.statistics.reboundsTotal].every(count)) return false;
+    seen.add(row.personId);
+    seconds += row.secondsPlayed;
+    points += row.statistics.points;
+  }
+  return seconds === duration * 5 && points === team.score;
+}
+
+function localTime(utc: string, zone: string, zh: boolean) {
+  const text = new Intl.DateTimeFormat(zh ? "zh-CN" : "en-GB", {
+    timeZone: zone, year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).format(new Date(utc));
+  return <time dateTime={utc}>{text}</time>;
+}
+
+function Receipt({ source, zone, zh, box = false }: { source: OfficialFinalsSource; zone: string; zh: boolean; box?: boolean }) {
+  const label = box ? (zh ? "NBA 官网技术统计" : "NBA.com box score") : (zh ? "NBA 官网比赛日" : "NBA.com games");
+  return <p className="flex flex-wrap items-center gap-x-2 text-xs leading-5 text-text-secondary">
+    <a className="scroll-mt-20 scroll-mb-2 inline-flex min-h-11 items-center text-accent underline underline-offset-4" href={source.url}
+      target="_blank" rel="noopener noreferrer">{label} ↗</a>
+    <span>{zh ? "获取于 " : "Retrieved "}{localTime(source.observedAt, zone, zh)} · {zone}</span>
+  </p>;
+}
+
+function PlayerTable({ side, away, zh }: { side: NbaPublicBoxSide; away: boolean; zh: boolean }) {
+  const title = away ? (zh ? "客队" : "Away") : (zh ? "主队" : "Home");
+  const minutes = (p: NbaPublicBoxPlayer) => Math.floor(p.secondsPlayed / 60) + ":" + String(p.secondsPlayed % 60).padStart(2, "0");
+  return <table className="mt-3 w-full table-fixed text-right text-xs leading-5 tabular-nums">
+    <caption className="py-2 text-left text-sm font-semibold">{title} · {side.tricode} · {side.score}</caption>
+    <thead className="text-text-secondary"><tr>
+      <th className="text-left" scope="col">{zh ? "球员" : "Player"}</th>
+      <th className="w-12" scope="col">{zh ? "时间" : "MIN"}</th>
+      <th className="w-9" scope="col">{zh ? "得分" : "PTS"}</th>
+      <th className="w-9" scope="col">{zh ? "篮板" : "REB"}</th>
+      <th className="w-9" scope="col">{zh ? "助攻" : "AST"}</th>
+    </tr></thead>
+    <tbody>{side.players.map(player => <tr key={player.personId} className="border-t border-border/60">
+      <th scope="row" className="py-2 pr-1 text-left font-medium [overflow-wrap:anywhere]">{player.firstName} {player.familyName}</th>
+      <td>{minutes(player)}</td><td className="font-semibold">{player.statistics.points}</td>
+      <td>{player.statistics.reboundsTotal}</td><td>{player.statistics.assists}</td>
+    </tr>)}</tbody>
+  </table>;
+}
+
+export function officialBox(value: unknown, selected: NbaPublicFinal, zone: string, zh: boolean, reloadDay?: () => void) {
+  const body = value as OfficialFinalsGameView | null;
+  if (body?.status !== "ready" || body.kind !== "game" || body.complete !== false || body.date !== selected.gameDate ||
+      !validSource(body.source, dayUrl(selected.gameDate))) return null;
+  if (!matches(body.game, selected)) {
+    if (!reloadDay || body.game?.nbaGameId !== selected.nbaGameId ||
+        !validFinal(body.game, selected.gameDate, body.source.observedAt)) return null;
+    return <div className="px-2 text-sm">
+      <p role="status">{zh ? "NBA 已更新本场记录。请重新载入后查看技术统计。"
+        : "NBA.com has updated this game. Reload the scores to check its box score."}</p>
+      <button type="button" onClick={reloadDay} className="scroll-mt-20 scroll-mb-2 min-h-11 text-accent underline underline-offset-4">
+        {zh ? "重新载入当日终场" : "Reload final scores for this day"}
+      </button>
+    </div>;
+  }
+  if (body.box?.status !== "ready") return null;
+  const { source, game } = body.box;
+  const expected = "https://www.nba.com/game/" + selected.away.tricode.toLowerCase() + "-vs-" +
+    selected.home.tricode.toLowerCase() + "-" + selected.nbaGameId + "/box-score";
+  const seen = new Set<number>();
+  if (!validSource(source, expected) || !matches(game, selected) || !validFinal(selected, selected.gameDate, source.observedAt) ||
+      !validPlayers(game.away, seen) || !validPlayers(game.home, seen)) return null;
+  return <div className="pb-2">
+    <p className="text-xs text-text-secondary">{zh ? "仅列有上场时间的球员。" : "Only players with recorded minutes are shown."}</p>
+    <PlayerTable side={game.away} away zh={zh} />
+    <PlayerTable side={game.home} away={false} zh={zh} />
+    <Receipt source={source} zone={zone} zh={zh} box />
+  </div>;
+}
+
+export function officialDay(value: unknown, date: string, zone: string, zh: boolean, reloadDay?: () => void) {
+  const body = value as OfficialFinalsDayView | null;
+  if (body?.status !== "ready" || body.kind !== "day" || body.complete !== false || body.date !== date ||
+      !validSource(body.source, dayUrl(date)) || !Array.isArray(body.finals) || !body.finals.length || body.finals.length > 100 ||
+      !body.finals.every(game => validFinal(game, date, body.source.observedAt)) ||
+      new Set(body.finals.map(game => game.nbaGameId)).size !== body.finals.length) return null;
+  return <div className="px-2 pb-2">
+    <p className="mt-1 text-sm font-semibold">{zh ? "已核实的常规赛终场 · 可能不全" : "Verified regular-season scores · May be incomplete"}</p>
+    <Receipt source={body.source} zone={zone} zh={zh} />
+    <ul className="mt-2 divide-y divide-border">{body.finals.map(game => <li className="py-3" key={game.nbaGameId}>
+      <p className="text-xs leading-5 text-text-secondary">{localTime(game.gameDateTimeUTC, zone, zh)} · {zone}</p>
+      <div className="my-2 grid gap-1 text-sm tabular-nums">
+        {[game.away, game.home].map((team, index) => <div key={team.teamId} className="flex items-center gap-2">
+          <span className="w-7 shrink-0 text-xs text-text-secondary">{index ? (zh ? "主" : "H") : (zh ? "客" : "A")}</span>
+          <span className="w-10 shrink-0 font-semibold">{team.tricode}</span>
+          <span className="min-w-0 flex-1 break-words text-xs text-text-secondary"><span className="sr-only">{zh ? "各节得分：" : "Points by period: "}</span>{team.periodPoints.join(" · ")}</span>
+          <strong className="text-lg">{team.score}</strong>
+        </div>)}
+      </div>
+      <OfficialDisclosure label={zh ? "本场技术统计" : "Box score"} context={game.away.tricode + " @ " + game.home.tricode} zh={zh}
+        failure={zh ? "本场球员技术统计暂不可用，已保留核实的终场比分。" : "The box score is unavailable. The verified final remains visible."}
+        load={async signal => officialBox(await fetchOfficial(new URLSearchParams({ date, gameId: game.nbaGameId }), signal), game, zone, zh, reloadDay)} />
+    </li>)}</ul>
+  </div>;
+}
