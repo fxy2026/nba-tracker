@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getCachedScheduleFeed } from "@/lib/api";
+import { getCachedScheduleFeed, scheduleFreshSeconds, SCHEDULE_OBSERVED_AT_HEADER } from "@/lib/api";
 import scheduleProjection from "@/data/schedule-projection-revision.json";
 
 // Serves the projected (sub-2MB) schedule so pages can pull it through the
@@ -15,13 +15,13 @@ export async function GET(request: Request) {
       status: 409, headers: { "Cache-Control": "no-store" },
     });
   }
-  const feed = { ...await getCachedScheduleFeed(), ...scheduleProjection };
-  if (feed.dates.length === 0) {
-    // Never let an empty answer stick in the CDN for 2h — callers fall back
-    // to the direct CDN fetch on non-200.
-    return NextResponse.json(feed, { status: 503, headers: { "Cache-Control": "no-store" } });
-  }
-  return NextResponse.json(feed, {
-    headers: { "Cache-Control": "public, s-maxage=7200, stale-while-revalidate=86400" },
+  const { observedAt, ...feed } = await getCachedScheduleFeed();
+  const seconds = feed.coverage && feed.dates.length ? scheduleFreshSeconds(observedAt) : 0;
+  const headers = new Headers({
+    "Cache-Control": seconds ? `public, s-maxage=${seconds}, stale-while-revalidate=86400` : "no-store",
   });
+  if (observedAt !== null) headers.set(SCHEDULE_OBSERVED_AT_HEADER, String(observedAt));
+  // An unavailable source must not allow Next or the shared HTTP cache to
+  // store the archive or an expired observation as a fresh 200 response.
+  return NextResponse.json({ ...feed, ...scheduleProjection }, { status: seconds ? 200 : 503, headers });
 }

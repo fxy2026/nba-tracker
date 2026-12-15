@@ -16,6 +16,7 @@ afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.restoreAllMocks(
 
 // Real pre-fix collision: the March regular-season game occupied the playoff
 // ID, and the actual regular-season ID was missing from the cached projection.
+const observationHeader = () => ({ 'X-NBA-Schedule-Observed-At': String(Date.now()) });
 function oldProjection(): ScheduleDate[] {
   const dates = structuredClone(archive.dates) as ScheduleDate[];
   const regular = dates.flatMap(d => d.games).find(g => g.gameId === '0022500989')!;
@@ -44,7 +45,7 @@ describe('revision-bound shared schedule cache', () => {
     const obsolete = oldProjection();
     expect(obsolete.flatMap(d => d.games).find(g => g.gameId === '0042500173')?.gameCode).toBe('20260316/LALHOU');
     expect(obsolete.flatMap(d => d.games).find(g => g.gameId === '0022500989')).toBeUndefined();
-    const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ ...identity, seasonYear: '2025', dates: obsolete }))
+    const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ ...identity, seasonYear: '2025', coverage: { source: 'nba-schedule', season: '2025-26' }, dates: obsolete }, { headers: observationHeader() }))
       .mockResolvedValue(new Response('blocked', { status: 403 }));
     vi.stubGlobal('fetch', fetcher);
     const api = await import('./api');
@@ -60,10 +61,10 @@ describe('revision-bound shared schedule cache', () => {
 
   it('preserves a matching projection and live/current data while deduplicating cold callers', async () => {
     const current = structuredClone(archive.dates[0].games[0]);
-    Object.assign(current, { gameId: '0022600001', gameCode: '20261021/OKCHOU', gameDateTimeUTC: '2026-10-21T23:00:00Z', gameStatus: 2, gameStatusText: 'Q2 5:00' });
+    Object.assign(current, { gameId: '0022600001', gameCode: '20261021/PHXLAL', gameDateTimeUTC: '2026-10-21T23:00:00Z', gameStatus: 2, gameStatusText: 'Q2 5:00' });
     current.homeTeam.score = 44; current.awayTeam.score = 42;
     const dates = [...archive.dates, { gameDate: '10/21/2026 00:00:00', games: [current] }];
-    const fetcher = vi.fn().mockResolvedValue(Response.json({ ...projection, seasonYear: '2026', dates }));
+    const fetcher = vi.fn().mockResolvedValue(Response.json({ ...projection, seasonYear: '2026', coverage: { source: 'nba-schedule', season: '2026-27' }, dates }, { headers: observationHeader() }));
     vi.stubGlobal('fetch', fetcher);
     const api = await import('./api');
     const [first, second] = await Promise.all([api.getFullSchedule(), api.getFullSchedule()]);
@@ -75,14 +76,21 @@ describe('revision-bound shared schedule cache', () => {
   });
 
   it('falls back to fresh live data rather than discarding it after a mismatched projection', async () => {
-    const liveDates = [{ gameDate: '10/21/2026 00:00:00', games: [] }];
-    const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ ...projection, revision: 'old', dates: oldProjection() }))
+    const priorCoverage = { source: 'nba-schedule', season: '2025-26' };
+    const live = structuredClone(archive.dates[0].games[0]);
+    Object.assign(live, { gameId: '0022600001', gameCode: '20261022/PHXLAL', gameDateTimeUTC: '2026-10-22T23:00:00Z', gameStatus: 1, gameStatusText: 'Scheduled' });
+    const liveDates = [{ gameDate: '10/21/2026 00:00:00', games: [] }, { gameDate: '10/22/2026 00:00:00', games: [live] }];
+    const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ ...projection, revision: 'old', seasonYear: '2025', dates: oldProjection(), coverage: priorCoverage }, { headers: observationHeader() }))
       .mockResolvedValueOnce(Response.json({ leagueSchedule: { seasonYear: '2026-27', gameDates: liveDates } }));
     vi.stubGlobal('fetch', fetcher);
     const api = await import('./api');
     const dates = await api.getFullSchedule();
     assertCorrected(dates);
-    expect(dates).toContainEqual(liveDates[0]); expect(api.getScheduleSeasonYear()).toBe('2026');
+    expect(dates).toContainEqual(liveDates[0]);
+    expect(dates.flatMap(day => day.games).find(game => game.gameId === live.gameId)).toMatchObject({
+      gameCode: live.gameCode, gameDateTimeUTC: live.gameDateTimeUTC,
+    });
+    expect(api.getScheduleSeasonYear()).toBe('2026');
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 });

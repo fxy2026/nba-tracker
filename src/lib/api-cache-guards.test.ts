@@ -6,13 +6,22 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 // degrade to the baked 2025-26 archive instead of to empty — these tests pin
 // both the merge behavior (live wins, archive fills) and the never-empty floor.
 
+const LIVE_DATE = "10/21/2025 00:00:00";
+const canonicalDay = {
+  gameDate: "10/22/2025 00:00:00",
+  games: [{
+    gameId: "0022500003", gameCode: "20251022/MEMDET", gameDateTimeUTC: "2025-10-22T23:00:00Z",
+    gameStatus: 1, gameStatusText: "Scheduled",
+    homeTeam: { teamId: 1610612765, teamTricode: "DET", score: 0 },
+    awayTeam: { teamId: 1610612763, teamTricode: "MEM", score: 0 },
+  }],
+};
 const goodSchedule = {
   leagueSchedule: {
     seasonYear: "2025-26",
-    gameDates: [{ gameDate: "10/21/2025 00:00:00", games: [] }],
+    gameDates: [{ gameDate: LIVE_DATE, games: [] }, canonicalDay],
   },
 };
-const LIVE_DATE = "10/21/2025 00:00:00";
 
 const goodPlayerRow: (string | number | null)[] = [
   1629029, "Doncic", "Luka", "luka-doncic", 1610612747, null, null,
@@ -58,13 +67,16 @@ afterEach(() => {
 });
 
 describe("schedule cache degradation guards", () => {
-  it("degrades an empty live feed to the baked archive and caches it", async () => {
-    const cdn = vi.fn().mockResolvedValue(jsonResponse({}));
+  it.each([{}, { leagueSchedule: { seasonYear: "2025-26", gameDates: [{ gameDate: LIVE_DATE, games: [] }] } }])
+  ("degrades a missing or all-empty live feed to the baked archive and caches it", async upstream => {
+    const cdn = vi.fn().mockResolvedValue(jsonResponse(upstream));
     vi.stubGlobal("fetch", scheduleFetch(cdn));
     const api = await loadApi();
 
     const first = await api.getFullSchedule();
     expect(first.length).toBeGreaterThan(200);
+    expect(first.find(day => day.gameDate === LIVE_DATE)?.games.length).toBeGreaterThan(0);
+    expect(api.getScheduleCoverage(first)).toBeNull();
     expect(api.getScheduleAge()).not.toBeNull();
 
     await api.getFullSchedule();
@@ -111,12 +123,16 @@ describe("schedule slim-route consumer path", () => {
   const slimFeed = {
     ...scheduleProjection,
     seasonYear: "2025",
-    dates: [{ gameDate: "10/21/2025 00:00:00", games: [] }],
+    coverage: { source: "nba-schedule", season: "2025-26" },
+    dates: [canonicalDay],
   };
+  function projection(data: unknown) {
+    return Response.json(data, { headers: { "X-NBA-Schedule-Observed-At": String(Date.now()) } });
+  }
 
   it("populates the in-memory cache from a slim-route hit without touching the CDN", async () => {
     const cdn = vi.fn();
-    vi.stubGlobal("fetch", scheduleFetch(cdn, () => jsonResponse(slimFeed)));
+    vi.stubGlobal("fetch", scheduleFetch(cdn, () => projection(slimFeed)));
     const api = await loadApi();
 
     const dates = await api.getFullSchedule();
@@ -151,7 +167,7 @@ describe("schedule slim-route consumer path", () => {
   it("falls back to the CDN when the slim route returns invalid JSON", async () => {
     const cdn = vi.fn().mockResolvedValue(jsonResponse(goodSchedule));
     vi.stubGlobal("fetch", scheduleFetch(cdn, () =>
-      ({ ok: true, status: 200, json: async () => { throw new Error("bad json"); } } as unknown as Response)
+      new Response("invalid json", { headers: { "X-NBA-Schedule-Observed-At": String(Date.now()) } })
     ));
     const api = await loadApi();
 
@@ -162,7 +178,7 @@ describe("schedule slim-route consumer path", () => {
 
   it("treats a 200 slim response with empty dates as a miss instead of committing it", async () => {
     const cdn = vi.fn().mockResolvedValue(jsonResponse(goodSchedule));
-    vi.stubGlobal("fetch", scheduleFetch(cdn, () => jsonResponse({ ...scheduleProjection, seasonYear: "2025", dates: [] })));
+    vi.stubGlobal("fetch", scheduleFetch(cdn, () => projection({ ...slimFeed, dates: [] })));
     const api = await loadApi();
 
     const dates = await api.getFullSchedule();
