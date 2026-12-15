@@ -71,8 +71,25 @@ export function buildPlayerIdentityDirectory(input: {
 export function indexedPlayerForIdentity(identity: PlayerIdentity, snapshot: PlayerIndexSnapshot): PlayerInfo | null {
   return snapshot.players.find(player => player.personId === identity.id) ?? null;
 }
-/** Compact search shared by home, search, and numeric-ID discovery. */
+function normalizedIdentity(player: PlayerIdentity) {
+  return {
+    player,
+    names: [player.name, ...player.aliases].map(normalizePlayerSearchText),
+    team: normalizePlayerSearchText([player.teamAbbr, player.teamLabel].filter(Boolean).join(" ")),
+  };
+}
+type NormalizedIdentity = ReturnType<typeof normalizedIdentity>;
+
+/** Normalize on demand for callers supplying their own, potentially mutable, rows. */
 export function searchPlayerIdentities(players: readonly PlayerIdentity[], query: string): PlayerIdentity[] {
+  return rankPlayerIdentities(players, query, normalizedIdentity);
+}
+/** The server supplies its own immutable directory. Store only directory text, not queries or results. */
+export function preparePlayerIdentitySearch(players: readonly PlayerIdentity[]): (query: string) => PlayerIdentity[] {
+  const normalized = players.map(normalizedIdentity);
+  return query => rankPlayerIdentities(normalized, query, row => row);
+}
+function rankPlayerIdentities<T>(rows: readonly T[], query: string, getNormalized: (row: T) => NormalizedIdentity): PlayerIdentity[] {
   const needle = normalizePlayerSearchText(query).slice(0, 100);
   if (!needle) return [];
   const terms = [...new Set(expandQuery(needle).map(normalizePlayerSearchText))];
@@ -84,9 +101,8 @@ export function searchPlayerIdentities(players: readonly PlayerIdentity[], query
   });
   const preferredId = preferredAliasPlayerId(needle);
   // Ambiguous surnames retain name/ID ties: dated coverage is not current activity.
-  return players.map(player => {
-    const names = [player.name, ...player.aliases].map(normalizePlayerSearchText);
-    const team = normalizePlayerSearchText([player.teamAbbr, player.teamLabel].filter(Boolean).join(" "));
+  return rows.map(row => {
+    const { player, names, team } = getNormalized(row);
     const score = String(player.id) === needle ? 0 : names.includes(needle) ? 1 : player.id === preferredId ? 1.5 : terms.some(term => names.includes(term)) ? 2
       : wholeNameTerms.some(term => names.some(name => term.test(name))) ? 3
       : terms.some(term => names.some(name => name.startsWith(term))) ? 4

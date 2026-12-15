@@ -3,7 +3,9 @@ import { buildPlayerIdentityDirectory, searchPlayerIdentities, type PlayerIdenti
 
 const { getDirectory } = vi.hoisted(() => ({ getDirectory: vi.fn() }));
 vi.mock("server-only", () => ({}));
-vi.mock("@/lib/player-identity-server", () => ({ getPlayerIdentityDirectory: getDirectory }));
+vi.mock("@/lib/player-identity-server", () => ({
+  searchPlayerIdentityDirectory: async (query: string) => searchPlayerIdentities(await getDirectory(), query),
+}));
 import { OFFICIAL_PLAYER_IDENTITIES } from "./official-player-registry";
 import { GET } from "@/app/api/players/search/route";
 

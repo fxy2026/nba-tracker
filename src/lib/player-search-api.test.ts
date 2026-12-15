@@ -1,7 +1,9 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import type { PlayerIdentity } from "./player-identity";
+import { searchPlayerIdentities, type PlayerIdentity } from "./player-identity";
 const { directory } = vi.hoisted(() => ({ directory: vi.fn() }));
-vi.mock("@/lib/player-identity-server", () => ({ getPlayerIdentityDirectory: directory }));
+vi.mock("@/lib/player-identity-server", () => ({
+  searchPlayerIdentityDirectory: async (query: string) => searchPlayerIdentities(await directory(), query),
+}));
 import { GET } from "@/app/api/players/search/route";
 const row = (id: number, name: string, extra: Partial<PlayerIdentity> = {}): PlayerIdentity => ({ id, name, href: `/player/${id}`, aliases: [], sources: ["all-time-registry"], teamLabel: null, teamAbbr: null, position: null, indexProvenance: null, shotCoverage: null, ...extra });
 const rows = [row(787, "Charles Barkley"), row(901, "Otis Thorpe"), row(76804, "George Gervin"), row(76681, "Julius Erving"), row(201939, "Stephen Curry", { sources: ["player-index"], teamLabel: "Golden State Warriors", teamAbbr: "GSW" }), row(893, "Michael Jordan"), row(2, "Historical ID fixture"), row(203999, "Nikola Jokić"), row(121, "Patrick Ewing"), row(201607, "Patrick Ewing"), row(1863, "Earl Boykins", { sources: ["historical-shots"] })];
