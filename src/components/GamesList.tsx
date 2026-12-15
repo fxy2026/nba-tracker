@@ -22,6 +22,7 @@ import TodayStars from "./TodayStars";
 import EmptyState from "./EmptyState";
 import EspnScoreboard from "./EspnScoreboard";
 import { normalizeEspnScoreboardView, type EspnScoreboardView } from "@/lib/espn-scoreboard";
+import { normalizeArchivedFinalIdentities, remainingEspnGames, type ArchivedFinalIdentity } from "@/lib/partial-day-scoreboard";
 import { AlertCircle } from "lucide-react";
 import { useLocale } from "@/components/LocaleProvider";
 
@@ -43,7 +44,17 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
   // Keep implicit-local identity stable across SSR/hydration. Resolve the actual
   // browser timezone only in fetchGames, as before.
   const requestKey = `${selectedDate}:${timeZone ?? "local"}`;
-  const [{ games: responseGames, navigation, planned, espn: responseEspn, key: responseKey }, setResults] = useState<{ games: ScheduleGame[]; navigation: ScheduleNavigation | null; planned: PlannedFixtureView | null; espn: EspnScoreboardView | null; key: string }>({ games: initialGames || [], navigation: null, planned: null, espn: null, key: requestKey });
+  const [{ games: responseGames, archivedFinalGameIds, navigation, planned, espn: responseEspn,
+    espnSupplemental: responseSupplemental, key: responseKey, archivedFinalIdentities,
+    retainedNba, staleNba, staleEspn }, setResults] = useState<{
+    games: ScheduleGame[]; navigation: ScheduleNavigation | null; planned: PlannedFixtureView | null;
+    espn: EspnScoreboardView | null; espnSupplemental: boolean; key: string;
+    archivedFinalGameIds: string[]; archivedFinalIdentities: ArchivedFinalIdentity[];
+    retainedNba: boolean; staleNba: boolean; staleEspn: boolean;
+  }>({
+    games: initialGames || [], navigation: null, planned: null, espn: null, espnSupplemental: false,
+    key: requestKey, archivedFinalGameIds: [], archivedFinalIdentities: [], retainedNba: false, staleNba: false, staleEspn: false,
+  });
   const [loading, setLoading] = useState(!initialGames);
   const [errorKey, setErrorKey] = useState<string | null>(null);
   const initialSeedKey = useRef(initialGames?.length ? requestKey : null);
@@ -53,16 +64,24 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
   const hasMatchingResults = responseKey === requestKey;
   const games = useMemo(() => hasMatchingResults ? responseGames : [], [responseGames, hasMatchingResults]);
   const error = errorKey === requestKey;
-  const espn = hasMatchingResults && games.length === 0 ? responseEspn : null;
+  const espnSupplemental = hasMatchingResults && responseSupplemental && games.length > 0;
+  const espn = useMemo(() => {
+    if (!hasMatchingResults || (games.length > 0 && !espnSupplemental) || !responseEspn) return null;
+    if (!staleEspn || responseEspn.state !== "ready" || !archivedFinalIdentities.length) return responseEspn;
+    // Reconcile only the displayed snapshot; keep its original retrieval
+    // timestamp and its unmodified events for another same-scope retry.
+    return { ...responseEspn, games: remainingEspnGames(responseEspn.games, archivedFinalIdentities) };
+  }, [archivedFinalIdentities, espnSupplemental, games.length, hasMatchingResults, responseEspn, staleEspn]);
+  const archivedOnly = espnSupplemental && games.every(game => archivedFinalGameIds.includes(game.gameId));
 
   const fetchGames = useCallback(async (date: string) => {
     const request = requests.begin();
     const { signal } = request;
     const key = `${date}:${timeZone ?? "local"}`;
-    setErrorKey(null);
+    const requestedTimeZone = timeZone ?? localTz();
     setResults((previous) => ({ ...previous, navigation: null, planned: null }));
     try {
-      const gamesRes = await fetch(`/api/games?date=${date}&tz=${encodeURIComponent(timeZone ?? localTz())}&navigation=1`, { signal });
+      const gamesRes = await fetch(`/api/games?date=${date}&tz=${encodeURIComponent(requestedTimeZone)}&navigation=1`, { signal });
       if (!gamesRes.ok) throw new Error("Failed to fetch games");
       const gamesJson = await gamesRes.json();
       if (!request.isCurrent()) return;
@@ -71,17 +90,57 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
         const order = (s: number) => s === 2 ? 0 : s === 1 ? 1 : 2;
         return order(a.gameStatus) - order(b.gameStatus);
       });
-      const nextEspn = gamesJson.espn ? normalizeEspnScoreboardView(gamesJson.espn, date, timeZone ?? localTz()) : null;
-      const providerFailed = rawGames.length === 0 && !!gamesJson.espn && (!nextEspn || nextEspn.state === "unavailable");
-      if (providerFailed) setErrorKey(key);
-      setResults(previous => ({ games: rawGames,
-        // A failed provider refresh must not erase last-known same-scope scores
-        // or stop their refresh loop. The existing failure banner marks them stale.
-        espn: providerFailed && previous.key === key && previous.espn?.state === "ready" && previous.espn.games.length > 0 ? previous.espn : nextEspn,
-        planned: gamesJson.planned ? normalizePlannedFixtureView(gamesJson.planned, { mode: "day", date, timeZone: timeZone ?? localTz() }) : null,
-        navigation: rawGames.length === 0 ? gamesJson.navigation ?? null : null, key }));
+      const nextEspn = gamesJson.espn ? normalizeEspnScoreboardView(gamesJson.espn, date, requestedTimeZone) : null;
+      const supplemental = gamesJson.espnSupplemental === true && rawGames.length > 0;
+      const providerFailed = (supplemental || (rawGames.length === 0 && !!gamesJson.espn)) &&
+        (!nextEspn || nextEspn.state === "unavailable");
+      setErrorKey(providerFailed ? key : null);
+      const archived = new Set(Array.isArray(gamesJson.archivedFinalGameIds) ? gamesJson.archivedFinalGameIds : []);
+      const currentArchived = rawGames.filter(game => game.gameStatus === 3 && archived.has(game.gameId)).map(game => game.gameId);
+      setResults(previous => {
+        const sameScope = previous.key === key;
+        const presentIds = new Set(rawGames.map(game => game.gameId));
+        // Only explicitly verified archived finals survive missing data on a
+        // failed refresh. Never retain an ordinary live NBA card as current.
+        const retained = providerFailed && sameScope
+          ? previous.games.filter(game => game.gameStatus === 3 && previous.archivedFinalGameIds.includes(game.gameId) && !presentIds.has(game.gameId))
+          : [];
+        const retainEspn = providerFailed && sameScope && previous.espn?.state === "ready" && previous.espn.games.length > 0;
+        const retainedIds = new Set(retained.map(game => game.gameId));
+        return {
+          games: retained.length ? [...rawGames, ...retained] : rawGames,
+          archivedFinalGameIds: [...currentArchived, ...retainedIds],
+          archivedFinalIdentities: [
+            ...normalizeArchivedFinalIdentities(gamesJson.archivedFinalIdentities, rawGames),
+            ...previous.archivedFinalIdentities.filter(identity => retainedIds.has(identity.nbaGameId)),
+          ],
+          retainedNba: retained.length > 0,
+          staleNba: false,
+          staleEspn: retainEspn,
+          // Keep the last successful scores and their original retrieval time
+          // only for this exact date/zone. The banner labels a failed refresh.
+          espn: retainEspn ? previous.espn : nextEspn,
+          espnSupplemental: supplemental || retained.length > 0,
+          planned: gamesJson.planned ? normalizePlannedFixtureView(gamesJson.planned, { mode: "day", date, timeZone: requestedTimeZone }) : null,
+          navigation: rawGames.length === 0 ? gamesJson.navigation ?? null : null, key,
+        };
+      });
     } catch {
-      if (request.isCurrent()) setErrorKey(key);
+      if (request.isCurrent()) {
+        setErrorKey(key);
+        setResults(previous => {
+          if (previous.key !== key) return previous;
+          // A whole-request failure on the ordinary NBA view does not mean
+          // the previous scores were replaced. Keep them visible as stale and
+          // keep polling if relevant. Never revive live rows in a mixed view.
+          const keepNbaSnapshot = !previous.espnSupplemental && !previous.espn && previous.games.length > 0;
+          const keptGames = keepNbaSnapshot ? previous.games : previous.games.filter(game => game.gameStatus !== 2);
+          return {
+            ...previous, games: keptGames, retainedNba: keptGames.length > 0, staleNba: keepNbaSnapshot,
+            staleEspn: previous.espn?.state === "ready" && previous.espn.games.length > 0,
+          };
+        });
+      }
     } finally {
       if (request.isCurrent()) setLoading(false);
     }
@@ -110,7 +169,13 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
   }), [games]);
   // Recheck on each render/refresh so a stale live-looking schedule row ages
   // out. The after-midnight extension waits for HomeClient's hydration gate.
-  const hasLiveGames = liveNow.length > 0 && (isToday || (readyToFetch && hasRecentLiveGame(liveNow)));
+  const pollNba = liveNow.length > 0 && (isToday || (readyToFetch && hasRecentLiveGame(liveNow)));
+  const hasLiveGames = pollNba && !staleNba;
+  const espnHasLiveGames = !!espn?.games.some(game => game.status === "live");
+  const showLiveRefresh = hasLiveGames || (espnHasLiveGames && !staleEspn);
+  const refreshErrorMessage = staleEspn && espn?.games.length
+    ? (isZh ? "刷新失败，正在显示上次成功获取的 ESPN 比分。" : "Refresh failed. Showing the last successfully retrieved ESPN scores.")
+    : retainedNba ? t.home.refreshFailed : (isZh ? "比分刷新失败。" : "Refresh failed.");
 
   const gameOfTheDay = useMemo(() => {
     if (final.length === 0) return null;
@@ -184,16 +249,22 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
       {error && (
         <div className="mt-4 flex items-center gap-2 px-3 py-2 rounded-lg bg-warning/10 border border-warning/30 text-warning text-xs">
           <AlertCircle size={14} className="shrink-0" />
-          <span className="flex-1">{espn?.games.length ? (isZh ? "刷新失败，正在显示上次成功获取的 ESPN 比分。" : "Refresh failed. Showing the last successfully retrieved ESPN scores.") : t.home.refreshFailed}</span>
+          <span className="flex-1" role="status">{refreshErrorMessage}</span>
           <button
-            onClick={() => { fetchGames(selectedDate); }}
+            onClick={() => {
+              if (staleNba) setErrorKey(null);
+              fetchGames(selectedDate);
+            }}
             className="font-medium underline decoration-dashed hover:no-underline"
           >
             {t.common.retry}
           </button>
         </div>
       )}
-      <LiveScoreRefresher hasLiveGames={hasLiveGames || !!espn?.games.some(game => game.status === "live")} onRefresh={refreshGames} />
+      {/* Keep a needed retry timer, not a visible "Live" label for old scores. */}
+      <div hidden={!showLiveRefresh}>
+        <LiveScoreRefresher hasLiveGames={pollNba || espnHasLiveGames} onRefresh={refreshGames} />
+      </div>
 
       {/* Live score ticker (only when live games — high-signal real-time element) */}
       {hasLiveGames && (
@@ -215,7 +286,8 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
           <span>{weekday} {monthShort} {dayNum}</span>
           <span className="h-px flex-1 bg-border" />
           <span>
-            <span className="text-text-primary font-semibold tabular-nums">{games.length}</span> games
+            <span className="text-text-primary font-semibold tabular-nums">{games.length}</span> {archivedOnly ? (isZh ? "场已保存的 NBA 终场" : "archived NBA finals")
+              : espnSupplemental ? (isZh ? "场 NBA 记录" : "NBA records") : "games"}
           </span>
           {hasLiveGames && (
             <span className="flex items-center gap-1.5 text-success">
@@ -301,7 +373,7 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
         </Link>
       )}
 
-      {espn?.state === "unavailable" && <EspnScoreboard view={espn} />}
+      {espn?.state === "unavailable" && <EspnScoreboard view={espn} supplemental={espnSupplemental} />}
 
       {/* Game cards by status — each group is its own section divider */}
       {games.length > 0 ? (
@@ -315,22 +387,23 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
           {liveNow.length > 0 && (
             <div>
               <div className="flex items-center gap-3 mb-3">
-                <h2 className="text-[10px] font-mono uppercase tracking-[0.25em] text-success flex items-center gap-2">
-                  <span className="relative flex h-2 w-2">
+                <h2 className={`text-[10px] font-mono uppercase tracking-[0.25em] flex items-center gap-2 ${staleNba ? "text-text-secondary" : "text-success"}`}>
+                  {!staleNba && <span className="relative flex h-2 w-2">
                     <span className="absolute inline-flex h-full w-full rounded-full bg-success opacity-75 animate-ping" />
                     <span className="relative inline-flex rounded-full h-2 w-2 bg-success" />
-                  </span>
-                  {t.home.liveNow}
+                  </span>}
+                  {staleNba ? (isZh ? "上次比分" : "Last known scores") : t.home.liveNow}
                 </h2>
-                <span className="h-px flex-1 bg-success/30" />
-                <span className="text-[10px] font-mono tabular-nums text-success/80">
+                <span className={`h-px flex-1 ${staleNba ? "bg-border" : "bg-success/30"}`} />
+                <span className={`text-[10px] font-mono tabular-nums ${staleNba ? "text-text-secondary" : "text-success/80"}`}>
                   {liveNow.length} {isZh ? "场比赛" : liveNow.length === 1 ? "game" : "games"}
-                  {hasLiveGames && <span className="text-text-secondary/60 ml-2">· {isZh ? "自动刷新" : "auto"}</span>}
+                  {pollNba && <span className="text-text-secondary/60 ml-2">· {staleNba
+                    ? (isZh ? "自动重试" : "auto retry") : (isZh ? "自动刷新" : "auto")}</span>}
                 </span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                 {liveNow.map((game) => (
-                  <GameCard key={game.gameId} game={game} />
+                  <GameCard key={game.gameId} game={game} stale={staleNba} />
                 ))}
               </div>
             </div>
@@ -377,7 +450,7 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
           )}
         </div>
       ) : espn?.state === "ready" ? (
-        <EspnScoreboard view={espn} />
+        <EspnScoreboard view={espn} stale={staleEspn} />
       ) : hasMatchingResults && planned?.state === "snapshot" ? (
         <PlannedFixtureSection view={planned} />
       ) : (
@@ -439,6 +512,7 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
         </div>
       )}
 
+      {espnSupplemental && espn?.state === "ready" && <EspnScoreboard view={espn} supplemental stale={staleEspn} />}
       {isToday && !espn && <TodayStars />}
     </>
   );

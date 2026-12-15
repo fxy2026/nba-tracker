@@ -7,6 +7,9 @@ import { getPlannedFixtureView } from "@/lib/planned-fixtures-server";
 import { validCalendarDate, validTimeZone } from "@/lib/planned-fixtures";
 import { getScheduleDayView, type ScheduleNavigation } from "@/lib/schedule-navigation";
 import { hasRecentLiveGame } from "@/lib/live-game-relevance";
+import { hasArchivedPartialSegment, matchesArchivedFinalIdentity, remainingEspnGames, type ArchivedFinalIdentity } from "@/lib/partial-day-scoreboard";
+import { validateObservedFinalGame } from "@/lib/observed-final-game";
+import observedFinals from "@/data/observed-final-games.json";
 
 function overlayLiveGames(games: ScheduleGame[], liveGames: NbaGame[]): ScheduleGame[] {
   const liveById = new Map(liveGames.map(game => [game.gameId, game]));
@@ -36,6 +39,33 @@ function dateInTz(utcIso: string, tz: string): string {
   const m = parts.find((p) => p.type === "month")!.value;
   const d = parts.find((p) => p.type === "day")!.value;
   return `${y}-${m}-${d}`;
+}
+
+function archiveEvidence(games: readonly ScheduleGame[]) {
+  const savedFinals: ArchivedFinalIdentity[] = [];
+  const archivedFinalIdentities: ArchivedFinalIdentity[] = [];
+  const seen = new Set<string>(), ambiguous = new Set<string>();
+  for (const row of games) {
+    if (seen.has(row.gameId)) ambiguous.add(row.gameId);
+    seen.add(row.gameId);
+  }
+  for (const row of games) {
+    if (row.gameStatus !== 3 || ambiguous.has(row.gameId) || !Object.hasOwn(observedFinals, row.gameId)) continue;
+    const game = validateObservedFinalGame((observedFinals as Readonly<Record<string, unknown>>)[row.gameId])?.game;
+    if (!game) continue;
+    const identity: ArchivedFinalIdentity = {
+      nbaGameId: game.nbaGameId, season: game.season, phase: game.phase, gameDateTimeUTC: game.gameDateTimeUTC,
+      awayTeamId: game.away.teamId, homeTeamId: game.home.teamId,
+    };
+    if (!matchesArchivedFinalIdentity(row, identity) || game.gameCode !== row.gameCode ||
+      dateInTz(row.gameDateTimeUTC, "America/New_York") !== game.gameDate ||
+      game.away.tricode !== row.awayTeam.teamTricode || game.home.tricode !== row.homeTeam.teamTricode) continue;
+    // A score revision does not change the verified game identity. Only an
+    // exact saved score can be described and retained as an archived final.
+    archivedFinalIdentities.push(identity);
+    if (game.away.score === row.awayTeam.score && game.home.score === row.homeTeam.score) savedFinals.push(identity);
+  }
+  return { savedFinals, archivedFinalIdentities };
 }
 
 export async function GET(request: NextRequest) {
@@ -129,26 +159,37 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    // Whole-season metadata (or one regular-season game) does not prove
-    // preseason coverage. Only explicitly empty dated rows from the matching
-    // validated NBA schedule establish additional empty ET days.
+    const { savedFinals, archivedFinalIdentities } = archiveEvidence(games);
+    const season = currentSeason();
+    const checkSupplement = tz !== null && !canonicalDayAvailable && savedFinals.some(game => game.season === season);
+    // An entire local day is covered only when every intersecting ET day is
+    // established. Season metadata alone does not fill a gap in a partial slate.
     const coverage = getScheduleCoverage(schedule);
-    if (games.length === 0 && coverage?.season === currentSeason(new Date(`${date}T12:00:00Z`))) {
-      const requiredDates = localDayUtcWindow(date, tz ?? "America/New_York").datesET;
-      for (const day of schedule) {
-        if (day.games.length !== 0) continue;
-        const [month, dayOfMonth, year] = day.gameDate.slice(0, 10).split("/");
-        const emptyDate = `${year}-${month}-${dayOfMonth}`;
-        if (requiredDates.includes(emptyDate) && !canonicalDatesET.includes(emptyDate)) canonicalDatesET.push(emptyDate);
+    const matchingSeasonCoverage = coverage?.season === currentSeason(new Date(`${date}T12:00:00Z`));
+    const requiredDates = ((games.length === 0 && matchingSeasonCoverage) || checkSupplement)
+      ? localDayUtcWindow(date, tz ?? "America/New_York").datesET : [];
+    if (requiredDates.length > 0) {
+      if (matchingSeasonCoverage) {
+        for (const day of schedule) {
+          if (day.games.length !== 0) continue;
+          const [month, dayOfMonth, year] = day.gameDate.slice(0, 10).split("/");
+          const emptyDate = `${year}-${month}-${dayOfMonth}`;
+          if (requiredDates.includes(emptyDate) && !canonicalDatesET.includes(emptyDate)) canonicalDatesET.push(emptyDate);
+        }
       }
       canonicalDayAvailable ||= requiredDates.length > 0 && requiredDates.every(key => canonicalDatesET.includes(key));
     }
 
-    // Keep provider-native IDs out of `data`: all existing detail, stars, ticker,
-    // analytics and box-score consumers treat those IDs as NBA identities.
-    const espn = games.length === 0 && (tz || isToday) && !canonicalDayAvailable
+    // Keep provider-native IDs out of `data`: existing detail, ticker, and
+    // box-score consumers treat those IDs as NBA identities.
+    const espnSupplemental = checkSupplement && !canonicalDayAvailable &&
+      hasArchivedPartialSegment(games, savedFinals, season, requiredDates, canonicalDatesET);
+    const fallback = (espnSupplemental || (games.length === 0 && (tz || isToday))) && !canonicalDayAvailable
       ? await getEspnDailyScoreboard(date, tz ?? "America/New_York", canonicalDatesET, request.signal)
       : undefined;
+    const espn = espnSupplemental && fallback?.state === "ready"
+      ? { ...fallback, games: remainingEspnGames(fallback.games, archivedFinalIdentities) }
+      : fallback;
 
     const cacheControl = espn?.state === "unavailable" ? "no-store" : isToday || hasRecentLiveGame(games) || espn?.games.some(game => game.status === "live")
       ? "public, s-maxage=30, stale-while-revalidate=120"
@@ -157,7 +198,15 @@ export async function GET(request: NextRequest) {
       : "public, s-maxage=300, stale-while-revalidate=3600";
 
     return NextResponse.json(
-      { data: games, ...(espn ? { espn } : {}), ...(games.length === 0 && navigation ? { navigation } : {}), ...(games.length === 0 && tz ? { planned: getPlannedFixtureView({ mode: "day", date, timeZone: tz }, schedule, getScheduleCoverage(schedule), canonicalDayAvailable, canonicalDatesET) } : {}) },
+      {
+        data: games,
+        ...(savedFinals.length ? { archivedFinalGameIds: savedFinals.map(game => game.nbaGameId) } : {}),
+        ...(archivedFinalIdentities.length ? { archivedFinalIdentities } : {}),
+        ...(espn ? { espn } : {}),
+        ...(espnSupplemental ? { espnSupplemental } : {}),
+        ...(games.length === 0 && navigation ? { navigation } : {}),
+        ...(games.length === 0 && tz ? { planned: getPlannedFixtureView({ mode: "day", date, timeZone: tz }, schedule, coverage, canonicalDayAvailable, canonicalDatesET) } : {}),
+      },
       { headers: { "Cache-Control": cacheControl } }
     );
   } catch {

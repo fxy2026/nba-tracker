@@ -84,13 +84,16 @@ function LeaderItem({ label, leader, tiedText }: { label: string; leader: Catego
 
 interface GameCardProps {
   game: ScheduleGame;
+  stale?: boolean;
 }
 
-export default memo(function GameCard({ game }: GameCardProps) {
+export default memo(function GameCard({ game, stale = false }: GameCardProps) {
   const { t, locale } = useLocale();
   const isZh = locale === "zh";
-  const status = getGameStatusDisplay(game.gameStatus, game.gameStatusText);
-  const isLive = game.gameStatus === 2;
+  const wasLive = game.gameStatus === 2;
+  const isLive = wasLive && !stale;
+  const status = wasLive && stale ? (isZh ? "上次状态：进行中" : "Last known: in progress")
+    : getGameStatusDisplay(game.gameStatus, game.gameStatusText);
   const isFinal = game.gameStatus === 3;
   const homeWon = isFinal && game.homeTeam.score > game.awayTeam.score;
   const awayWon = isFinal && game.awayTeam.score > game.homeTeam.score;
@@ -227,7 +230,7 @@ export default memo(function GameCard({ game }: GameCardProps) {
               )}
             </div>
           </div>
-          <span className={`text-xl font-bold font-mono tabular-nums shrink-0 flex items-center gap-1 transition-colors ${awayWon ? "text-text-primary" : isFinal ? "text-text-secondary" : "text-text-primary"} ${awayFlash ? "score-flash" : ""}`}>
+          <span className={`text-xl font-bold font-mono tabular-nums shrink-0 flex items-center gap-1 transition-colors ${awayWon ? "text-text-primary" : isFinal ? "text-text-secondary" : "text-text-primary"} ${isLive && awayFlash ? "score-flash" : ""}`}>
             {game.gameStatus > 1 ? game.awayTeam.score : "-"}
             {awayWon && <span className="text-success text-xs">&#10003;</span>}
           </span>
@@ -251,7 +254,7 @@ export default memo(function GameCard({ game }: GameCardProps) {
               )}
             </div>
           </div>
-          <span className={`text-xl font-bold font-mono tabular-nums shrink-0 flex items-center gap-1 transition-colors ${homeWon ? "text-text-primary" : isFinal ? "text-text-secondary" : "text-text-primary"} ${homeFlash ? "score-flash" : ""}`}>
+          <span className={`text-xl font-bold font-mono tabular-nums shrink-0 flex items-center gap-1 transition-colors ${homeWon ? "text-text-primary" : isFinal ? "text-text-secondary" : "text-text-primary"} ${isLive && homeFlash ? "score-flash" : ""}`}>
             {game.gameStatus > 1 ? game.homeTeam.score : "-"}
             {homeWon && <span className="text-success text-xs">&#10003;</span>}
           </span>
