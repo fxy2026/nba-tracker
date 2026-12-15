@@ -5,27 +5,38 @@ import { useLocale } from './LocaleProvider';
 import TeamLogo from './TeamLogo';
 import { TEAM_META } from '@/lib/teams';
 
-function statusLabel(game: EspnScoreGame, zh: boolean): string {
+function statusLabel(game: EspnScoreGame, zh: boolean, stale: boolean): string {
+  if (stale && game.status === 'live') return zh ? '上次状态：进行中' : 'Last known: in progress';
   return ({ scheduled: zh ? '未开始' : 'Scheduled', live: zh ? '进行中' : 'Live', final: zh ? '已结束' : 'Final', postponed: zh ? '延期' : 'Postponed', canceled: zh ? '取消' : 'Canceled' })[game.status];
 }
 /** Separate cards avoid treating ESPN event/player IDs as NBA identities. */
-export default function EspnScoreboard({ view }: { view: EspnScoreboardView }) {
+export default function EspnScoreboard({ view, supplemental = false, stale = false }: {
+  view: EspnScoreboardView; supplemental?: boolean; stale?: boolean;
+}) {
   const { locale } = useLocale(), zh = locale === 'zh';
   if (view.state === 'unavailable') return <p role="status" className="mt-4 text-sm text-text-secondary">
-    {zh ? '当日比分源暂时不可用，无法确认是否有比赛。已公布的常规赛赛程不代表当日比分。' : 'Daily score sources are unavailable; game availability could not be confirmed. Published regular-season fixtures do not establish today’s scores.'}
+    {supplemental
+      ? (zh ? 'ESPN 备用比分暂时无法获取，已确认的 NBA 记录仍可查看。' : 'ESPN supplemental scores are unavailable. Confirmed NBA records remain visible.')
+      : zh ? '当日比分源暂时不可用，无法确认是否有比赛。已公布的常规赛赛程不代表当日比分。' : 'Daily score sources are unavailable; game availability could not be confirmed. Published regular-season fixtures do not establish today’s scores.'}
   </p>;
-  return <section className="mt-6 min-w-0" aria-label={zh ? 'ESPN 当日比分' : 'ESPN daily scores'}>
+  // An empty supplement can mean all rows matched an archived final,
+  // not that ESPN had no games on this date.
+  if (supplemental && view.games.length === 0) return null;
+  return <section className="mt-6 min-w-0" aria-label={supplemental ? (zh ? 'ESPN 备用比分' : 'ESPN supplemental scores') : (zh ? 'ESPN 当日比分' : 'ESPN daily scores')}>
     <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-text-secondary">
-      <h2 className="font-semibold text-text-primary">{zh ? '当日比赛' : 'Daily games'} · ESPN</h2>
+      <h2 className="font-semibold text-text-primary">{supplemental ? (zh ? '备用比分' : 'Supplemental scores') : (zh ? '当日比赛' : 'Daily games')} · ESPN</h2>
       <span className="break-words">{view.timeZone}</span>
     </div>
     <p className="mb-2 text-xs text-text-secondary">{zh ? '查询时间' : 'Retrieved'}: <time dateTime={view.retrievedAtUTC}>{new Intl.DateTimeFormat(zh ? 'zh-CN' : 'en-US', { timeZone: view.timeZone, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date(view.retrievedAtUTC))}</time></p>
-    <p className="mb-3 text-xs text-text-secondary">{zh ? 'NBA 数据暂缺，使用 ESPN 备用比分。比赛详情在 ESPN 打开。' : 'NBA data is unavailable. Scores are supplied by ESPN; game details open on ESPN.'}</p>
+    <p className="mb-3 text-xs text-text-secondary">{supplemental
+      ? (zh ? 'NBA 记录未覆盖当天全部比赛。下方为 ESPN 备用比分，可能与上方记录重叠；这些卡片的详情在 ESPN 打开。'
+        : 'NBA records may not cover the full day. ESPN scores below may overlap with the NBA list; details for these cards open on ESPN.')
+      : zh ? 'NBA 数据暂缺，使用 ESPN 备用比分。比赛详情在 ESPN 打开。' : 'NBA data is unavailable. Scores are supplied by ESPN; game details open on ESPN.'}</p>
     {view.games.length === 0 ? <p className="glass-tile p-4 text-sm text-text-secondary">{zh ? 'ESPN 在所选日期未列出比赛。' : 'ESPN lists no games on the selected date.'}</p> : <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
       {view.games.map(game => <article key={game.key} className="glass-tile min-w-0 overflow-hidden p-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-text-secondary">
           <span>{game.seasonType === 1 ? (zh ? '季前赛' : 'Preseason') : game.seasonType === 3 ? (zh ? '季后赛' : 'Postseason') : (zh ? '常规赛' : 'Regular season')}</span>
-          <span className={game.status === 'live' ? 'text-success' : ''}>{statusLabel(game, zh)}{game.status === 'live' ? ` · ${game.statusText}` : ''}</span>
+          <span className={game.status === 'live' && !stale ? 'text-success' : ''}>{statusLabel(game, zh, stale)}{game.status === 'live' && !stale ? ` · ${game.statusText}` : ''}</span>
         </div>
         <time dateTime={game.tipoffUTC} className="mb-3 block text-xs text-text-secondary">{new Intl.DateTimeFormat(zh ? 'zh-CN' : 'en-US', { timeZone: view.timeZone, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date(game.tipoffUTC))}</time>
         {[game.away, game.home].map((team, index) => <div key={team.id} className="flex min-h-11 min-w-0 items-center justify-between gap-3">
