@@ -65,18 +65,32 @@ vi.mock('react', async original => ({
 vi.mock('next/navigation', () => ({ useSearchParams: () => new URLSearchParams(runtime.query) }));
 vi.mock('@/components/LocaleProvider', () => ({ useLocale: () => ({ locale: runtime.locale, t: runtime.locale === 'zh' ? zh : en }) }));
 vi.mock('@/components/ToastProvider', () => ({ useToast: () => ({ toast: runtime.toast }) }));
-import CompareClient, { type PlayerData } from '@/app/compare/CompareClient';
+import CompareClient, { ThreeWayCompare, type PlayerData } from '@/app/compare/CompareClient';
 
 type BoxProps = {
   player: PlayerData | null; query: string; results: PlayerData[]; compact?: boolean;
   onPick: (p: PlayerData) => void; onQuery: (q: string) => void; onClear?: () => void;
 };
 const base = { teamAbbr: 'CHI', teamName: 'Bulls', teamCity: 'Chicago', jersey: '', position: '', pts: 30, reb: 6, ast: 5 };
-const wilt: PlayerData = { ...base, personId: 76375, firstName: 'Wilt', lastName: 'Chamberlain', iconicId: '76375-1961', isIconicSeason: true, season: '1961-62' };
-const jordan: PlayerData = { ...base, personId: 893, firstName: 'Michael', lastName: 'Jordan', iconicId: '893-1995', isIconicSeason: true, season: '1995-96' };
+const wilt: PlayerData = { ...base, personId: 76375, firstName: 'Wilt', lastName: 'Chamberlain', iconicId: '76375-1961', isIconicSeason: true, season: '1961-62', seasonYear: 1961 };
+const jordan: PlayerData = { ...base, personId: 893, firstName: 'Michael', lastName: 'Jordan', iconicId: '893-1995', isIconicSeason: true, season: '1995-96', seasonYear: 1995 };
 const curry: PlayerData = { ...base, personId: 201939, firstName: 'Stephen', lastName: 'Curry', indexProvenance: { source: 'bundled-archive', season: '2025-26', stale: true, retrievedAt: null } };
-const currySeason: PlayerData = { ...curry, iconicId: '201939-2015', isIconicSeason: true, season: '2015-16', story: 'The complete selected record' };
+const currySeason: PlayerData = { ...curry, iconicId: '201939-2015', isIconicSeason: true, season: '2015-16', seasonYear: 2015, story: 'The complete selected record' };
 const records = new Map([wilt, jordan, curry, currySeason].map(p => [p.iconicId ?? String(p.personId), p]));
+const historicSeasons = [
+  ['901-1992', { ...base, personId: 787, firstName: 'Charles', lastName: 'Barkley', iconicId: '787-1992', isIconicSeason: true, season: '1992-93', seasonYear: 1992 }],
+  ['77506-1961', { ...base, personId: 600015, firstName: 'Oscar', lastName: 'Robertson', iconicId: '600015-1961', isIconicSeason: true, season: '1961-62', seasonYear: 1961 }],
+  ['78318-1977', { ...base, personId: 78450, firstName: 'Bill', lastName: 'Walton', iconicId: '78450-1977', isIconicSeason: true, season: '1977-78', seasonYear: 1977 }],
+] as const;
+const searchId = (url: string) => new URL(url, 'https://example.test').searchParams.get('id') ?? '';
+function installHistoricalLookups() {
+  // The real lookup route returns the formal ID for either spelling.
+  fetcher.mockImplementation(async (url: string) => {
+    const id = searchId(url);
+    const match = historicSeasons.find(([alias, player]) => id === alias || id === player.iconicId);
+    return response(match?.[1] ?? records.get(id) ?? null);
+  });
+}
 const pairA = 'p1=76375-1961&p2=893-1995';
 const pairB = 'p1=893-1995&p2=76375-1961';
 let tree: ReactNode;
@@ -386,6 +400,112 @@ describe('Compare URL navigation and real selection handlers', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
     back(); await settle(); expect(boxes()[0].player).toEqual(curry);
     expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+});
+
+
+describe('Compare verified historical season links', () => {
+  const [barkleyAlias, barkley] = historicSeasons[0];
+
+  it.each(historicSeasons.flatMap(([alias, player]) => [0, 1, 2].map(slot =>
+    ({ alias, player, slot, name: `p${slot + 1}` }),
+  )))('shows $alias in $name, without rewriting the link or refetching its formal ID', async ({ alias, player, slot }) => {
+    installHistoricalLookups();
+    const lineup = [wilt, jordan, currySeason];
+    lineup[slot] = player;
+    const url = lineup.map((p, index) => `p${index + 1}=${index === slot ? alias : p.iconicId}`).join('&');
+    const formal = url.replace(alias, player.iconicId);
+    mount(url); await settle();
+    expect(boxes().map(b => b.player)).toEqual(lineup);
+    expect(actualURL.search).toBe(`?${url}`);
+    expect(fetcher.mock.calls.map(([url]) => searchId(url))).toEqual(lineup.map(p => p.iconicId));
+    navigate(formal); await settle();
+    expect(boxes().map(b => b.player)).toEqual(lineup);
+    back(); await settle(); expect(boxes().map(b => b.player)).toEqual(lineup);
+    forward(); await settle(); expect(boxes().map(b => b.player)).toEqual(lineup);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(history).toEqual([url, formal]); expect(replace).not.toHaveBeenCalled();
+  });
+
+  it('shares the original pair and moves the old link on swap without another lookup', async () => {
+    installHistoricalLookups();
+    const clipboard = { writeText: vi.fn().mockResolvedValue(undefined) };
+    vi.stubGlobal('navigator', { clipboard });
+    mount(`p1=${barkleyAlias}&p2=${jordan.iconicId}`); await settle();
+    const share = nodes(tree).find(node => node.type === 'button' && node.props['aria-label'] === 'Share comparison');
+    expect(share).toBeDefined();
+    await (share!.props.onClick as () => Promise<void>)();
+    expect(clipboard.writeText).toHaveBeenCalledWith(actualURL.href);
+    swap(); await settle();
+    expect(ids().slice(0, 2)).toEqual([jordan.iconicId, barkley.iconicId]);
+    expect(actualURL.search).toBe(`?p1=${jordan.iconicId}&p2=${barkleyAlias}`);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('reuses one pending lookup for both URL spellings, even across a slot change', async () => {
+    const pending = deferred<ReturnType<typeof response>>();
+    fetcher.mockReturnValue(pending.promise);
+    mount(`p1=${barkleyAlias}`);
+    const signal = fetcher.mock.calls[0][1].signal as AbortSignal;
+    navigate(`p1=${barkley.iconicId}&p2=${barkleyAlias}`);
+    swap();
+    expect(actualURL.search).toBe(`?p1=${barkleyAlias}&p2=${barkley.iconicId}`);
+    expect(signal.aborted).toBe(false); expect(fetcher).toHaveBeenCalledTimes(1);
+    pending.resolve(response(barkley)); await settle();
+    expect(ids().slice(0, 2)).toEqual([barkley.iconicId, barkley.iconicId]);
+    back(); await settle();
+    expect(boxes()[0].player).toEqual(barkley); expect(boxes()[1].player).toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a late aliased response after switching to a different comparison', async () => {
+    const body = deferred<{ data: PlayerData }>();
+    fetcher.mockImplementation(async (url: string) => searchId(url) === jordan.iconicId
+      ? response(jordan)
+      : { ok: true, json: () => body.promise });
+    mount(`p1=${barkleyAlias}`); await settle();
+    const signal = fetcher.mock.calls[0][1].signal as AbortSignal;
+    navigate(`p1=${jordan.iconicId}`); await settle();
+    body.resolve({ data: barkley }); await settle();
+    expect(signal.aborted).toBe(true);
+    expect(ids().slice(0, 2)).toEqual([jordan.iconicId, null]);
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { requested: '901', returned: barkley },
+    { requested: '901-1991', returned: barkley },
+    { requested: 'unknown-1992', returned: barkley },
+    { requested: barkleyAlias, returned: { ...barkley, iconicId: undefined, isIconicSeason: false, isLegend: true } },
+    { requested: barkleyAlias, returned: { ...barkley, personId: 901 } },
+    { requested: barkleyAlias, returned: { ...barkley, seasonYear: 1991, season: '1991-92' } },
+    { requested: barkleyAlias, returned: { ...barkley, season: '1991-92' } },
+    { requested: barkleyAlias, returned: { ...barkley, isIconicSeason: false } },
+  ])('rejects an unverified record for $requested ($returned.personId $returned.season $returned.isIconicSeason)', async ({ requested, returned }) => {
+    fetcher.mockResolvedValue(response(returned));
+    mount(`p1=${requested}`); await settle();
+    expect(ids()).toEqual([null, null]);
+    expect(actualURL.search).toBe(`?p1=${requested}`);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher.mock.calls.map(([url]) => searchId(url))).toEqual([requested === barkleyAlias ? barkley.iconicId : requested]);
+  });
+
+  it('leaves a successful lookup for a bare ID untouched', async () => {
+    const separateCareer = { ...base, personId: 901, firstName: 'Other', lastName: 'Player', isLegend: true };
+    fetcher.mockResolvedValue(response(separateCareer));
+    mount('p1=901'); await settle();
+    expect(boxes()[0].player).toEqual(separateCareer);
+    expect(fetcher.mock.calls.map(([url]) => searchId(url))).toEqual(['901']);
+  });
+
+  it.each(['en', 'zh'] as const)('does not declare a three-way winner across different periods in %s', async locale => {
+    runtime.locale = locale; installHistoricalLookups();
+    mount(`p1=${barkleyAlias}&p2=${jordan.iconicId}&p3=${wilt.iconicId}`); await settle();
+    const comparison = nodes(tree).find(node => node.type === ThreeWayCompare);
+    expect(comparison).toBeDefined();
+    const text = contentText(ThreeWayCompare(comparison!.props as Parameters<typeof ThreeWayCompare>[0]));
+    expect(text).toContain(locale === 'zh' ? '数据时期不同或未知，无法判定整体领先者' : 'Different or unknown periods: overall comparison unavailable');
+    expect(text).not.toMatch(/leads \d\/\d categories|统治 \d\/\d 项数据/);
   });
 });
 

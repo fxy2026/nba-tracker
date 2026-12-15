@@ -12,6 +12,7 @@ import RelatedPages from "@/components/RelatedPages";
 import RadarChart from "@/components/RadarChart";
 import type { PlayerAccolades } from "@/lib/playerAccolades";
 import type { PlayStyle } from "@/lib/iconicSeasons";
+import { canonicalIconicSeasonId } from "@/lib/iconic-season-id";
 import { PLAY_STYLE_LABEL } from "@/lib/iconicSeasons";
 import { getLeagueEra } from "@/lib/leagueEra";
 import { playerIndexLabel, type PlayerIndexProvenance } from "@/lib/player-index-provenance";
@@ -70,6 +71,15 @@ type PlayerSlots = [PlayerData | null, PlayerData | null, PlayerData | null];
 type PlayerIds = [string | null, string | null, string | null];
 type PlayerLookup = { controller: AbortController; promise: Promise<PlayerData | null> };
 const comparisonPlayerId = (player: PlayerData) => player.iconicId ?? String(player.personId);
+const matchesComparisonPlayerId = (player: PlayerData, id: string) => {
+  const { personId, isIconicSeason, seasonYear, season } = player;
+  if (!Number.isSafeInteger(personId) || comparisonPlayerId(player) !== id) return false;
+  if (!id.includes("-")) return !isIconicSeason && String(personId) === id;
+  // The composite key, player, and actual stats period must all agree.
+  return isIconicSeason === true && typeof seasonYear === "number"
+    && `${personId}-${seasonYear}` === id
+    && season === `${seasonYear}-${String((seasonYear + 1) % 100).padStart(2, "0")}`;
+};
 const comparisonIds = (query: string): PlayerIds => {
   const params = new URLSearchParams(query);
   return [params.get("p1"), params.get("p2"), params.get("p3")];
@@ -634,8 +644,11 @@ export default function ComparePage() {
     const generation = ++generationRef.current;
     requestedIdsRef.current = ids;
     applyPlayers(available);
+    // Preserve the original URLs for history, but use one lookup for both
+    // spellings of each verified historical season.
+    const lookupIds = ids.map(id => id && canonicalIconicSeasonId(id));
     for (const [id, lookup] of lookupsRef.current) {
-      if (!ids.includes(id)) {
+      if (!lookupIds.includes(id)) {
         lookup.controller.abort();
         lookupsRef.current.delete(id);
       }
@@ -659,7 +672,7 @@ export default function ComparePage() {
           const res = await fetch(`/api/search?id=${encodeURIComponent(id)}&context=1`, { signal: controller.signal });
           if (!res.ok || controller.signal.aborted) return null;
           const json = await res.json();
-          if (controller.signal.aborted || !json.data || comparisonPlayerId(json.data) !== id) return null;
+          if (controller.signal.aborted || !json.data || !matchesComparisonPlayerId(json.data, id)) return null;
           knownPlayersRef.current.set(id, json.data);
           return json.data as PlayerData;
         } catch { return null; }
@@ -670,7 +683,7 @@ export default function ComparePage() {
       lookupsRef.current.set(id, lookup);
       return lookup.promise;
     };
-    void Promise.all([resolve(ids[0]), resolve(ids[1]), resolve(ids[2])]).then((players) => {
+    void Promise.all([resolve(lookupIds[0]), resolve(lookupIds[1]), resolve(lookupIds[2])]).then((players) => {
       if (generation !== generationRef.current) return;
       if (comparisonQuery(ids) !== comparisonQuery(comparisonIds(window.location.search))) return;
       applyPlayers(players);
@@ -689,7 +702,7 @@ export default function ComparePage() {
     writtenQueryRef.current = null;
     attemptedIdsRef.current.clear();
     const ids = comparisonIds(incomingQuery);
-    const available: PlayerSlots = ids.map(id => id ? knownPlayersRef.current.get(id) ?? null : null) as PlayerSlots;
+    const available: PlayerSlots = ids.map(id => id ? knownPlayersRef.current.get(canonicalIconicSeasonId(id)) ?? null : null) as PlayerSlots;
     // A new URL replaces the old comparison and its autocomplete drafts.
     setQuery1(""); setQuery2(""); setQuery3("");
     setResults1([]); setResults2([]); setResults3([]);

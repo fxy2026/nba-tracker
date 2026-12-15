@@ -8,6 +8,8 @@
 // the correct face. For long-retired players (Jordan, Magic, etc.) the
 // allTimeLeaders.ts personIds are reused.
 
+import { canonicalIconicSeasonId } from "./iconic-season-id";
+
 // Loose play-style taxonomy — short tags that capture HOW the player won, not
 // just how many points. Useful for "different roads to the same destination"
 // comparisons (Curry '16 off-ball-shooter vs Westbrook '17 iso-creator).
@@ -407,14 +409,7 @@ export const PLAY_STYLE_LABEL: Record<PlayStyle, { en: string; zh: string }> = {
   "playmaking-big": { en: "Playmaking Big", zh: "组织型内线" },
 };
 
-/** Historical composite links refer to these specific curated season records.
- * Never remap bare player IDs: each former number belongs to another real player. */
-const LEGACY_ICONIC_SEASON_IDS: Readonly<Record<string, string>> = {
-  "901-1992": "787-1992",
-  "77506-1961": "600015-1961",
-  "78318-1977": "78450-1977",
-};
 export function findIconicSeason(id: string): IconicSeason | undefined {
-  const canonical = LEGACY_ICONIC_SEASON_IDS[id] ?? id;
+  const canonical = canonicalIconicSeasonId(id);
   return ICONIC_SEASONS.find(season => season.id === canonical);
 }
