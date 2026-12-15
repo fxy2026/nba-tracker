@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { EspnScoreboardView, EspnScoreGame } from "@/lib/espn-scoreboard";
 import EspnScoreboard from "./EspnScoreboard";
-import { fetchOfficial } from "./OfficialFinalsPanel";
+import { fetchOfficial, revealOfficialLookupFeedback } from "./OfficialFinalsPanel";
 
 const flags = vi.hoisted(() => ({ locale: "zh" }));
 vi.mock("./LocaleProvider", () => ({ useLocale: () => flags }));
@@ -84,4 +84,49 @@ it.each([false, true])("rechecks the Eastern cutoff before an explicit request, 
     vi.useRealTimers();
     vi.unstubAllGlobals();
   }
+});
+
+it.each(["zh", "en"])("offers a scoped card lookup for a regular-season final without a request (%s)", locale => {
+  flags.locale = locale;
+  const read = vi.fn();
+  vi.stubGlobal("fetch", read);
+  try {
+    const other = { ...event("90002", "2026-12-15T02:30:00Z"), status: "live" as const };
+    const html = show(view([game, other]));
+    const title = locale === "zh" ? "查找本站技术统计" : "Find box score";
+    const articles = html.match(/<article\b[\s\S]*?<\/article>/g) ?? [];
+    expect(articles).toHaveLength(2);
+    expect(articles[0]).toContain(title);
+    expect(articles[0]).toContain("min-h-[44px]");
+    expect(articles[0]).toMatch(/<button\b[^>]*\bme-8\b/);
+    expect(articles[1]).not.toContain(title);
+    expect(html).toContain(locale === "zh" ? "在站内查看 NBA 官方终场比分" : "View final scores from NBA.com");
+    expect(read).not.toHaveBeenCalled();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it.each([
+  { active: true, hidden: true, shouldScroll: true },
+  { active: true, hidden: false, shouldScroll: false },
+  { active: false, hidden: true, shouldScroll: false },
+])("only reveals obscured lookup feedback while the source still holds focus ($active, $hidden)", ({ active, hidden, shouldScroll }) => {
+  const scrollIntoView = vi.fn(), focus = vi.fn();
+  const rect = (top: number, bottom: number) => ({ left: 40, width: 200, height: bottom - top, top, bottom });
+  const status = {
+    hasAttribute: (name: string) => name === "data-official-card-feedback", getBoundingClientRect: () => rect(424, 460),
+    contains: () => true,
+  };
+  const doc: { activeElement?: unknown; defaultView: object; documentElement: object; elementFromPoint: () => object } = {
+    defaultView: { innerHeight: 900, getComputedStyle: () => ({ scrollPaddingTop: "132px", scrollPaddingBottom: "56px" }) },
+    documentElement: {}, elementFromPoint: () => ({}),
+  };
+  const trigger = {
+    ownerDocument: doc, isConnected: true, nextElementSibling: status,
+    getBoundingClientRect: () => hidden ? rect(35, 79) : rect(380, 424), contains: () => true, scrollIntoView, focus,
+  };
+  doc.activeElement = active ? trigger : {};
+  revealOfficialLookupFeedback(trigger as unknown as HTMLButtonElement);
+  expect(focus).not.toHaveBeenCalled();
+  if (shouldScroll) expect(scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: "center", inline: "nearest", behavior: "instant" });
+  else expect(scrollIntoView).not.toHaveBeenCalled();
 });

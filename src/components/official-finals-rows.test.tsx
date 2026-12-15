@@ -9,7 +9,7 @@ vi.mock("next/link", async original => {
   const { default: Link } = await original<typeof import("next/link")>();
   return { default: (props: ComponentProps<typeof Link>) => <Link {...props} data-prefetch={String(props.prefetch)} /> };
 });
-import { officialBox, officialDay } from "./OfficialFinalsRows";
+import { focusOfficialBox, officialBox, officialDay } from "./OfficialFinalsRows";
 
 const zone = "Asia/Singapore", date = "2026-12-14";
 const game: NbaPublicFinal = {
@@ -338,4 +338,16 @@ it.each(conflicts)("cannot use a valid-looking hint to bypass original box or so
   const body = fixture(), hint = profileHint(body.box.game.away.players[0]);
   edit(body);
   expect(officialBox(addHints(body, [hint]), game, zone, false)).toBeNull();
+});
+
+it("focuses only the requested box button and centers the complete compact row, not just the button or the expanded box", () => {
+  const focus = vi.fn(), scrollSummary = vi.fn(), scrollButton = vi.fn();
+  const visit = vi.fn((selector: string) => selector === "[data-official-box-summary]" ? { scrollIntoView: scrollSummary }
+    : selector === "[data-official-box-trigger]" ? { isConnected: true, focus, scrollIntoView: scrollButton } : null);
+  const row = { querySelector: visit } as unknown as HTMLLIElement;
+  focusOfficialBox(row);
+  expect(focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+  expect(scrollSummary).toHaveBeenCalledExactlyOnceWith({ block: "center", inline: "nearest", behavior: "instant" });
+  expect(scrollButton).not.toHaveBeenCalled();
+  expect(focus.mock.invocationCallOrder[0]).toBeLessThan(scrollSummary.mock.invocationCallOrder[0]);
 });
