@@ -85,9 +85,10 @@ function LeaderItem({ label, leader, tiedText }: { label: string; leader: Catego
 interface GameCardProps {
   game: ScheduleGame;
   stale?: boolean;
+  observedAt?: number;
 }
 
-export default memo(function GameCard({ game, stale = false }: GameCardProps) {
+export default memo(function GameCard({ game, stale = false, observedAt }: GameCardProps) {
   const { t, locale } = useLocale();
   const isZh = locale === "zh";
   const wasLive = game.gameStatus === 2;
@@ -202,6 +203,16 @@ export default memo(function GameCard({ game, stale = false }: GameCardProps) {
           >
             {isLive && <span className="inline-block w-1.5 h-1.5 rounded-full bg-success live-pulse" />}
             {status}
+            {wasLive && stale && observedAt !== undefined && (
+              <span className="ml-1 text-[10px] tabular-nums">
+                <span className="sr-only">{isZh ? "比分观测时间：" : "Score observed at: "}</span>
+                <time dateTime={new Date(observedAt).toISOString()}>
+                  {new Intl.DateTimeFormat(isZh ? "zh-CN" : "en-US", {
+                    timeZone: "UTC", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "short",
+                  }).format(observedAt)}
+                </time>
+              </span>
+            )}
             {isLive && game.gameStatusText.toLowerCase().includes("half") && (
               <span className="ml-1 px-1 py-0.5 text-[9px] font-bold bg-accent-amber/15 text-accent-amber rounded">{t.gameCard.halftime}</span>
             )}

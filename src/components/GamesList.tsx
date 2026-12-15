@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback, useRef, useMemo } from "react";
+import { Component, createRef, useEffect, useState, useCallback, useRef, useMemo, type ReactNode } from "react";
 import Link from "next/link";
 import Image from "next/image";
 import type { ScheduleGame } from "@/lib/nba-contracts";
@@ -22,14 +22,311 @@ import TodayStars from "./TodayStars";
 import EmptyState from "./EmptyState";
 import EspnScoreboard from "./EspnScoreboard";
 import { normalizeEspnScoreboardView, type EspnScoreboardView } from "@/lib/espn-scoreboard";
-import { normalizeArchivedFinalIdentities, remainingEspnGames, type ArchivedFinalIdentity } from "@/lib/partial-day-scoreboard";
+import { isCredibleScoreboardFinal } from "@/lib/scoreboard-final";
+import { currentSeason } from "@/lib/constants";
+import { createZonedCalendarDate } from "@/lib/zoned-calendar-date";
+import { matchedEspnFinals, normalizeArchivedFinalIdentities, remainingEspnGames, type ArchivedFinalIdentity } from "@/lib/partial-day-scoreboard";
 import { AlertCircle } from "lucide-react";
 import { useLocale } from "@/components/LocaleProvider";
+
+const LIVE_WINDOW_MS = 30_000;
+
+type LiveObservation = { source: "schedule" | "scoreboard"; observedAt: number };
+export type LiveObservations = Readonly<Record<string, LiveObservation>>;
+
+const EMPTY_OBSERVATIONS: LiveObservations = {};
+type ClockPoint = { key: string; observedAt: number };
+type LiveClock = { scope: string; revision: string; receivedAt: number | null; now: number; expired: Record<string, number> };
+
+function validObservationTime(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 8.64e15 - LIVE_WINDOW_MS;
+}
+
+function readLiveObservations(value: unknown, rows: readonly ScheduleGame[]): LiveObservations {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return EMPTY_OBSERVATIONS;
+  const input = value as Record<string, unknown>;
+  const observations: Record<string, LiveObservation> = Object.create(null);
+  const seen = new Set<string>();
+  for (const { gameId, gameStatus } of rows) {
+    if (seen.has(gameId)) { delete observations[gameId]; continue; }
+    seen.add(gameId);
+    if (gameStatus !== 2 || !/^\d{10}$/.test(gameId) || !Object.hasOwn(input, gameId)) continue;
+    const record = input[gameId];
+    if (!record || typeof record !== "object" || Array.isArray(record)) continue;
+    const { source, observedAt } = record as Partial<LiveObservation>;
+    if ((source === "schedule" || source === "scoreboard") && validObservationTime(observedAt)) {
+      observations[gameId] = { source, observedAt };
+    }
+  }
+  return observations;
+}
+
+type OrderedScore = { game: ScheduleGame; proof?: LiveObservation; archived: boolean; finalAt?: number };
+type ScoreOrder = ReadonlyMap<string, OrderedScore>;
+type ScoreSnapshot = {
+  games: ScheduleGame[]; archivedFinalGameIds: string[]; liveObservations: LiveObservations;
+  staleNba: boolean; order: ScoreOrder | null; receivedAt: number | null;
+};
+
+function scoreIdentity(game: ScheduleGame): string | null {
+  const home = game.homeTeam?.teamId, away = game.awayTeam?.teamId;
+  const tipoff = /(Z|[+-]\d{2}:\d{2})$/.test(game.gameDateTimeUTC) ? Date.parse(game.gameDateTimeUTC) : NaN;
+  if (!/^\d{10}$/.test(game.gameId) || !Number.isFinite(tipoff) ||
+    !Number.isSafeInteger(home) || !Number.isSafeInteger(away) || home <= 0 || away <= 0 || home === away) return null;
+  return [game.gameId, tipoff, home, away].join(":");
+}
+
+const easternDate = createZonedCalendarDate("America/New_York");
+
+// ESPN cannot distinguish two NBA IDs occupying the same slot. Include
+// every visible row in this check, not just the rows with a live clock.
+function conflictsWithFinal(game: ScheduleGame, other: ScheduleGame) {
+  const sameMatch = game.homeTeam.teamId === other.homeTeam?.teamId &&
+    game.awayTeam.teamId === other.awayTeam?.teamId &&
+    Date.parse(game.gameDateTimeUTC) === Date.parse(other.gameDateTimeUTC);
+  return other.gameId === game.gameId ? !sameMatch : sameMatch;
+}
+
+function rememberedScore(game: ScheduleGame, proof: LiveObservation | undefined, archived: boolean, now: number,
+  slate: readonly ScheduleGame[]): OrderedScore {
+  // Store the time of acceptance, never a new source timestamp: an impossible
+  // early score must not become trustworthy because a fallback arrived later.
+  const accepted = game.gameStatus === 3 && slate.filter(row => row.gameId === game.gameId).length === 1 &&
+    isCredibleScoreboardFinal({ ...game, gameTimeUTC: game.gameDateTimeUTC }, now) &&
+    !slate.some(row => conflictsWithFinal(game, row));
+  return { game, proof, archived, finalAt: accepted ? now : undefined };
+}
+
+// A new worker may not have seen the last response's confirmed final. Only
+// reconcile an exact, unique match within this browser's date + zone scope.
+// A previous result is not an archive receipt or a newly observed score.
+function reconcileTerminalFallback(order: ScoreOrder, slate: readonly ScheduleGame[], current: EspnScoreboardView | null,
+  failed: boolean, previous: readonly ScheduleGame[], now: number) {
+  const remembered: ScheduleGame[] = [];
+  if (!failed && !current?.games.some(event => event.status === "live")) return { view: current, remembered };
+  const present = new Set(slate.map(row => row.gameId));
+  const candidates = [...order.values()];
+  const finals = candidates.flatMap(({ game, finalAt }) => {
+    if (finalAt === undefined || finalAt > now || !/^002\d{7}$/.test(game.gameId) || Number(game.gameId.slice(5)) === 0 ||
+        candidates.some(other => conflictsWithFinal(game, other.game)) ||
+        slate.some(row => conflictsWithFinal(game, row))) return [];
+    const season = currentSeason(new Date(easternDate(game.gameDateTimeUTC) + "T12:00:00Z"));
+    return season.slice(2, 4) === game.gameId.slice(3, 5) ? [{
+      game, season, phase: "regular" as const, gameDateTimeUTC: game.gameDateTimeUTC,
+      awayTeamId: game.awayTeam.teamId, homeTeamId: game.homeTeam.teamId,
+    }] : [];
+  });
+  const matched = matchedEspnFinals(current?.games ?? [], finals);
+  const excluded = new Set<ScheduleGame>();
+  const games = current?.games.filter(event => {
+    const match = matched.get(event);
+    if (!match || event.status !== "live") return true;
+    excluded.add(match.game);
+    return false;
+  });
+  for (const { game } of finals) {
+    if (!present.has(game.gameId) && (excluded.has(game) || (failed && previous.includes(game)))) remembered.push(game);
+  }
+  return { view: current && games && excluded.size ? { ...current, games } : current, remembered };
+}
+
+// A newer request can carry an older snapshot. Order only comparable rows in
+// this date/zone, never point totals: an actual correction can lower a score.
+function orderScores(rows: ScheduleGame[], rawProofs: unknown, archived: Set<unknown>,
+  previous: ScoreSnapshot | null, now: number) {
+  const order = new Map(previous?.order);
+  const proofs = { ...readLiveObservations(rawProofs, rows) };
+  const archivedIds: string[] = [];
+  // A server seed has no ordering state until the browser receives a response.
+  if (previous && !previous.order) {
+    for (const game of previous.games) {
+      const key = scoreIdentity(game), proof = previous.liveObservations[game.gameId];
+      if (key && (game.gameStatus === 3 || (proof && proof.observedAt <= now))) {
+        order.set(key, rememberedScore(game, proof, previous.archivedFinalGameIds.includes(game.gameId), now, previous.games));
+      }
+    }
+  }
+  const games = rows.map(game => {
+    const { gameId, gameStatus } = game;
+    const key = scoreIdentity(game);
+    const saved = gameStatus === 3 && archived.has(gameId);
+    if (!key) {
+      delete proofs[gameId];
+      if (saved) archivedIds.push(gameId);
+      return game;
+    }
+    const prior = order.get(key);
+    const proof = proofs[gameId];
+    const incoming = proof && proof.observedAt <= now ? proof : undefined;
+    if (!incoming) delete proofs[gameId];
+    if (prior?.game.gameStatus === 3 && (gameStatus !== 3 || (saved && !prior.archived &&
+      (game.homeTeam.score !== prior.game.homeTeam.score || game.awayTeam.score !== prior.game.awayTeam.score)))) {
+      delete proofs[gameId];
+      if (prior.archived) archivedIds.push(gameId);
+      return prior.game;
+    }
+    if (gameStatus === 2 && prior?.proof && (!incoming || incoming.observedAt <= prior.proof.observedAt)) {
+      // An omitted row, a failed request or a missing clock breaks continuity.
+      // Only a strictly newer observation may then turn LIVE back on.
+      if (incoming && !previous?.staleNba && previous?.liveObservations[gameId] === prior.proof) {
+        proofs[gameId] = prior.proof;
+      } else {
+        delete proofs[gameId];
+      }
+      return prior.game;
+    }
+    if (gameStatus === 3 || incoming) {
+      order.delete(key);
+      order.set(key, rememberedScore(game, incoming, saved, now, rows));
+    }
+    if (saved) archivedIds.push(gameId);
+    return game;
+  });
+  // Keep brief absences ordered without synthesizing rows or retaining an
+  // unbounded collection of replaced identities in a long-running tab.
+  for (const key of order.keys()) {
+    if (order.size <= 64) break;
+    order.delete(key);
+  }
+  return { games, proofs, archivedIds, order };
+}
+
+function useLiveClock(scope: string, points: ClockPoint[], enabled: boolean, receivedAt: number | null): LiveClock | null {
+  const [sample, setSample] = useState<LiveClock | null>(null);
+  const revision = points.map(({ key, observedAt }) => `${key}:${observedAt}`).sort().join(",");
+  useEffect(() => {
+    if (!enabled || points.length === 0 || typeof window === "undefined" || typeof document === "undefined") return;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const synchronize = () => {
+      clearTimeout(timeout);
+      if (document.visibilityState === "hidden") return;
+      const now = Date.now();
+      let nextExpiry = Infinity;
+      for (const { observedAt } of points) {
+        if (observedAt <= now && now < observedAt + LIVE_WINDOW_MS) nextExpiry = Math.min(nextExpiry, observedAt + LIVE_WINDOW_MS);
+      }
+      setSample(previous => {
+        // An expired observation must not reappear after a clock rollback or a cache replay.
+        const expired = previous?.scope === scope ? { ...previous.expired } : {};
+        for (const { key, observedAt } of points) {
+          if (now - observedAt >= LIVE_WINDOW_MS) expired[key] = Math.max(expired[key] ?? 0, observedAt);
+        }
+        return { scope, revision, receivedAt, now, expired };
+      });
+      if (Number.isFinite(nextExpiry)) timeout = setTimeout(synchronize, Math.max(1, nextExpiry - now));
+    };
+    synchronize();
+    document.addEventListener("visibilitychange", synchronize);
+    window.addEventListener("pageshow", synchronize);
+    window.addEventListener("focus", synchronize);
+    return () => {
+      clearTimeout(timeout);
+      document.removeEventListener("visibilitychange", synchronize);
+      window.removeEventListener("pageshow", synchronize);
+      window.removeEventListener("focus", synchronize);
+    };
+  }, [scope, revision, points, enabled, receivedAt]);
+  if (!enabled) return null;
+  const current = sample?.scope === scope ? sample : null;
+  if (current?.revision === revision && current.receivedAt === receivedAt) return current;
+  // The server seed must wait for the first browser clock check. A refresh
+  // already carries that check: use receipt time to measure age, never as
+  // the observation itself or to extend a previously expired observation.
+  return receivedAt === null ? null : {
+    scope, revision, receivedAt, now: receivedAt, expired: current?.expired ?? {},
+  };
+}
+
+function isFresh(clock: LiveClock | null, key: string, observedAt: number | undefined): boolean {
+  return clock !== null && observedAt !== undefined && observedAt <= clock.now &&
+    clock.now - observedAt < LIVE_WINDOW_MS && observedAt > (clock.expired[key] ?? 0);
+}
+
+type GridFocusProps = { scope: string; arrangement: string; children: ReactNode };
+type GridFocusSnapshot = { focused: Element; card: Element; bottom: number; ring: number; topEdge: number; navEdge: number };
+
+function cardInGrid(grid: HTMLElement, target: Element) {
+  let card = target;
+  while (card.parentElement && card.parentElement !== grid) card = card.parentElement;
+  return card.parentElement === grid && card.querySelector('a[aria-label][href^="/game/"]') ? card : null;
+}
+
+function mobileFocusFrame(document: Document, view: Window) {
+  const nav = document.querySelector('nav[aria-label="Mobile navigation"]')?.getBoundingClientRect();
+  const top = view.visualViewport?.offsetTop ?? 0;
+  const bottom = top + (view.visualViewport?.height ?? view.innerHeight);
+  return nav && nav.width > 0 && nav.height > 0 && nav.top > top && nav.top < bottom
+    ? { top, navEdge: nav.top, left: nav.left, right: nav.right }
+    : null;
+}
+
+// The snapshot precedes DOM movement. A normal score update with unchanged
+// groups/order does not read layout, and an unrelated control never qualifies.
+export class GameFocusGrid extends Component<GridFocusProps> {
+  private grid = createRef<HTMLDivElement>();
+  private pointerFocus: Element | null = null;
+
+  private markPointer = (event: { nativeEvent: { isTrusted: boolean } }) => {
+    if (event.nativeEvent.isTrusted) this.pointerFocus = this.grid.current?.ownerDocument.activeElement ?? null;
+  };
+
+  getSnapshotBeforeUpdate(previous: GridFocusProps): GridFocusSnapshot | null {
+    if (previous.scope !== this.props.scope || previous.arrangement === this.props.arrangement) return null;
+    const grid = this.grid.current;
+    const doc = grid?.ownerDocument;
+    const focused = doc?.activeElement;
+    if (!grid || !doc || !focused || doc.visibilityState === "hidden" || !doc.hasFocus() ||
+        this.pointerFocus === focused || !grid.contains(focused) || !focused.matches(":focus-visible")) return null;
+    const card = cardInGrid(grid, focused);
+    const view = doc.defaultView ?? window;
+    const frame = card && mobileFocusFrame(doc, view);
+    if (!card || !frame) return null;
+
+    const rect = focused.getBoundingClientRect(), outline = view.getComputedStyle(focused);
+    const ring = Math.max(0, (parseFloat(outline.outlineWidth) || 0) + (parseFloat(outline.outlineOffset) || 0));
+    if (!rect.width || !rect.height || rect.top - ring < frame.top || rect.bottom + ring > frame.navEdge ||
+        rect.left >= frame.right || rect.right <= frame.left) return null;
+    // A sticky header or another overlay may already obscure the target.
+    const x = rect.left + rect.width / 2;
+    const edge = Math.min(1, rect.height / 2);
+    if (!card.contains(doc.elementFromPoint(x, rect.top + edge)) ||
+        !card.contains(doc.elementFromPoint(x, rect.bottom - edge))) return null;
+    return { focused, card, bottom: rect.bottom, ring, topEdge: frame.top, navEdge: frame.navEdge };
+  }
+
+  componentDidUpdate(_previous: GridFocusProps, _state: unknown, snapshot: GridFocusSnapshot | null) {
+    if (!snapshot) return;
+    const grid = this.grid.current;
+    const doc = grid?.ownerDocument;
+    const { focused, card, bottom, ring } = snapshot;
+    if (!grid || !doc || doc.visibilityState === "hidden" || !doc.hasFocus() || doc.activeElement !== focused ||
+        this.pointerFocus === focused || !focused.isConnected || !focused.matches(":focus-visible") ||
+        cardInGrid(grid, focused) !== card) return;
+    const view = doc.defaultView ?? window;
+    const frame = mobileFocusFrame(doc, view);
+    if (!frame || frame.top !== snapshot.topEdge || frame.navEdge !== snapshot.navEdge) return;
+
+    const rect = focused.getBoundingClientRect();
+    const delta = Math.ceil(rect.bottom + ring - frame.navEdge);
+    if (rect.bottom <= bottom || rect.left >= frame.right || rect.right <= frame.left ||
+        delta <= 0 || rect.top - delta - ring < frame.top) return;
+    view.scrollBy({ top: delta, behavior: "instant" });
+  }
+
+  render() {
+    return <div ref={this.grid} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4"
+      onPointerDownCapture={this.markPointer} onWheelCapture={this.markPointer}
+      onKeyDownCapture={(event) => { if (event.nativeEvent.isTrusted) this.pointerFocus = null; }}
+      onBlurCapture={(event) => { if (this.pointerFocus === event.target) this.pointerFocus = null; }}
+    >{this.props.children}</div>;
+  }
+}
 
 interface GamesListProps {
   selectedDate: string;
   timeZone?: string;
   initialGames?: ScheduleGame[];
+  initialLiveObservations?: LiveObservations;
   // HomeClient resolves the browser date/zone after hydration. Keep any valid
   // server seed visible, but avoid an immediately superseded initial request.
   readyToFetch?: boolean;
@@ -38,7 +335,7 @@ interface GamesListProps {
   isToday: boolean;
 }
 
-export default function GamesList({ selectedDate, initialGames, isToday, timeZone, readyToFetch = true }: GamesListProps) {
+export default function GamesList({ selectedDate, initialGames, initialLiveObservations, isToday, timeZone, readyToFetch = true }: GamesListProps) {
   const { t, locale } = useLocale();
   const isZh = locale === "zh";
   // Keep implicit-local identity stable across SSR/hydration. Resolve the actual
@@ -46,14 +343,16 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
   const requestKey = `${selectedDate}:${timeZone ?? "local"}`;
   const [{ games: responseGames, archivedFinalGameIds, navigation, planned, espn: responseEspn,
     espnSupplemental: responseSupplemental, key: responseKey, archivedFinalIdentities,
-    retainedNba, staleNba, staleEspn }, setResults] = useState<{
-    games: ScheduleGame[]; navigation: ScheduleNavigation | null; planned: PlannedFixtureView | null;
+    retainedNba, previousFinals, staleNba, staleEspn, liveObservations, retryLive, receivedAt }, setResults] = useState<ScoreSnapshot & {
+    navigation: ScheduleNavigation | null; planned: PlannedFixtureView | null;
     espn: EspnScoreboardView | null; espnSupplemental: boolean; key: string;
-    archivedFinalGameIds: string[]; archivedFinalIdentities: ArchivedFinalIdentity[];
-    retainedNba: boolean; staleNba: boolean; staleEspn: boolean;
+    archivedFinalIdentities: ArchivedFinalIdentity[];
+    retainedNba: boolean; previousFinals: boolean; staleEspn: boolean;
+    retryLive: boolean;
   }>({
-    games: initialGames || [], navigation: null, planned: null, espn: null, espnSupplemental: false,
-    key: requestKey, archivedFinalGameIds: [], archivedFinalIdentities: [], retainedNba: false, staleNba: false, staleEspn: false,
+    order: null, receivedAt: null, games: initialGames || [], navigation: null, planned: null, espn: null, espnSupplemental: false,
+    key: requestKey, archivedFinalGameIds: [], archivedFinalIdentities: [], retainedNba: false, previousFinals: false, staleNba: false, staleEspn: false,
+    liveObservations: readLiveObservations(initialLiveObservations, initialGames ?? []), retryLive: false,
   });
   const [loading, setLoading] = useState(!initialGames);
   const [errorKey, setErrorKey] = useState<string | null>(null);
@@ -96,31 +395,39 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
         (!nextEspn || nextEspn.state === "unavailable");
       setErrorKey(providerFailed ? key : null);
       const archived = new Set(Array.isArray(gamesJson.archivedFinalGameIds) ? gamesJson.archivedFinalGameIds : []);
-      const currentArchived = rawGames.filter(game => game.gameStatus === 3 && archived.has(game.gameId)).map(game => game.gameId);
+      const receivedAt = Date.now();
       setResults(previous => {
         const sameScope = previous.key === key;
-        const presentIds = new Set(rawGames.map(game => game.gameId));
-        // Only explicitly verified archived finals survive missing data on a
-        // failed refresh. Never retain an ordinary live NBA card as current.
+        const ordered = orderScores(rawGames, gamesJson.liveObservations, archived, sameScope ? previous : null, receivedAt);
+        const presentIds = new Set(ordered.games.map(game => game.gameId));
+        // Keep explicit archive receipts separate from a previous response.
+        // Never retain an ordinary live NBA card as current.
         const retained = providerFailed && sameScope
           ? previous.games.filter(game => game.gameStatus === 3 && previous.archivedFinalGameIds.includes(game.gameId) && !presentIds.has(game.gameId))
           : [];
         const retainEspn = providerFailed && sameScope && previous.espn?.state === "ready" && previous.espn.games.length > 0;
         const retainedIds = new Set(retained.map(game => game.gameId));
+        const { view, remembered } = reconcileTerminalFallback(ordered.order, [...ordered.games, ...retained],
+          retainEspn ? previous.espn : nextEspn, providerFailed, sameScope ? previous.games : [], receivedAt);
+        const previousFinals = remembered.length > 0;
         return {
-          games: retained.length ? [...rawGames, ...retained] : rawGames,
-          archivedFinalGameIds: [...currentArchived, ...retainedIds],
+          games: retained.length || previousFinals ? [...ordered.games, ...retained, ...remembered] : ordered.games,
+          previousFinals,
+          order: ordered.order, receivedAt,
+          archivedFinalGameIds: [...ordered.archivedIds, ...retainedIds],
           archivedFinalIdentities: [
-            ...normalizeArchivedFinalIdentities(gamesJson.archivedFinalIdentities, rawGames),
+            ...normalizeArchivedFinalIdentities(gamesJson.archivedFinalIdentities, ordered.games),
             ...previous.archivedFinalIdentities.filter(identity => retainedIds.has(identity.nbaGameId)),
           ],
           retainedNba: retained.length > 0,
           staleNba: false,
           staleEspn: retainEspn,
+          liveObservations: ordered.proofs,
+          retryLive: gamesJson.retryLive === true,
           // Keep the last successful scores and their original retrieval time
           // only for this exact date/zone. The banner labels a failed refresh.
-          espn: retainEspn ? previous.espn : nextEspn,
-          espnSupplemental: supplemental || retained.length > 0,
+          espn: view,
+          espnSupplemental: supplemental || retained.length > 0 || previousFinals,
           planned: gamesJson.planned ? normalizePlannedFixtureView(gamesJson.planned, { mode: "day", date, timeZone: requestedTimeZone }) : null,
           navigation: rawGames.length === 0 ? gamesJson.navigation ?? null : null, key,
         };
@@ -162,17 +469,39 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
     fetchGames(selectedDate);
   }, [fetchGames, selectedDate]);
 
-  const { liveNow, upcoming, final } = useMemo(() => ({
-    liveNow: games.filter((g) => g.gameStatus === 2),
+  const { liveCandidates, upcoming, final } = useMemo(() => ({
+    liveCandidates: games.filter((g) => g.gameStatus === 2),
     upcoming: games.filter((g) => g.gameStatus === 1),
     final: games.filter((g) => g.gameStatus === 3),
   }), [games]);
-  // Recheck on each render/refresh so a stale live-looking schedule row ages
-  // out. The after-midnight extension waits for HomeClient's hydration gate.
-  const pollNba = liveNow.length > 0 && (isToday || (readyToFetch && hasRecentLiveGame(liveNow)));
-  const hasLiveGames = pollNba && !staleNba;
+  // Keep the existing cross-midnight rule and independently honor a scoped
+  // retry hint when the API has already withheld every stale live row.
+  const pollNba = (hasMatchingResults && retryLive) ||
+    (liveCandidates.length > 0 && (isToday || (readyToFetch && hasRecentLiveGame(liveCandidates))));
+  const observations = hasMatchingResults ? liveObservations : EMPTY_OBSERVATIONS;
   const espnHasLiveGames = !!espn?.games.some(game => game.status === "live");
-  const showLiveRefresh = hasLiveGames || (espnHasLiveGames && !staleEspn);
+  const espnRetrievedAt = espnHasLiveGames && espn && /(Z|[+-]\d{2}:\d{2})$/.test(espn.retrievedAtUTC)
+    ? Date.parse(espn.retrievedAtUTC) : undefined;
+  const clockPoints = useMemo(() => {
+    const points = liveCandidates.flatMap(({ gameId }) => observations[gameId]
+      ? [{ key: gameId, observedAt: observations[gameId].observedAt }] : []);
+    if (validObservationTime(espnRetrievedAt)) points.push({ key: "espn", observedAt: espnRetrievedAt });
+    return points;
+  }, [liveCandidates, observations, espnRetrievedAt]);
+  const clock = useLiveClock(requestKey, clockPoints, readyToFetch, hasMatchingResults ? receivedAt : null);
+  const liveNow = !staleNba && pollNba ? liveCandidates.filter(({ gameId }) =>
+    isFresh(clock, gameId, observations[gameId]?.observedAt)) : [];
+  const liveIds = new Set(liveNow.map(game => game.gameId));
+  const lastKnown = liveCandidates.filter(game => !liveIds.has(game.gameId));
+  const hasLiveGames = liveNow.length > 0;
+  const espnDisplayStale = staleEspn || (espnHasLiveGames && !isFresh(clock, "espn", espnRetrievedAt));
+  const showLiveRefresh = hasLiveGames || (espnHasLiveGames && !espnDisplayStale);
+  const shouldPoll = pollNba || espnHasLiveGames;
+  const refresher = (
+    <div hidden={!showLiveRefresh}>
+      <LiveScoreRefresher hasLiveGames={shouldPoll} onRefresh={refreshGames} />
+    </div>
+  );
   const refreshErrorMessage = staleEspn && espn?.games.length
     ? (isZh ? "刷新失败，正在显示上次成功获取的 ESPN 比分。" : "Refresh failed. Showing the last successfully retrieved ESPN scores.")
     : retainedNba ? t.home.refreshFailed : (isZh ? "比分刷新失败。" : "Refresh failed.");
@@ -228,6 +557,7 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
   if (error && games.length === 0 && !espn) {
     return (
       <div className="mt-6">
+        {shouldPoll && refresher}
         <EmptyState
           icon={AlertCircle}
           tone="danger"
@@ -243,6 +573,13 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
   const monthShort = dateObj.toLocaleDateString("en-US", { month: "short" }).toUpperCase();
   const weekday = dateObj.toLocaleDateString("en-US", { weekday: "short" }).toUpperCase();
   const dayNum = dateObj.getDate();
+
+  const cardGroups = [
+    { id: "live", rows: liveNow, title: t.home.liveNow },
+    { id: "last-known", rows: lastKnown, title: isZh ? "上次比分" : "Last known scores" },
+    { id: "upcoming", rows: upcoming, title: t.common.upcoming },
+    { id: "final", rows: final, title: t.common.final },
+  ].filter(({ rows }) => rows.length > 0);
 
   return (
     <>
@@ -261,10 +598,13 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
           </button>
         </div>
       )}
+      {hasMatchingResults && previousFinals && (
+        <p role="status" className="mt-3 text-xs text-text-secondary">
+          {isZh ? "部分比赛显示上次确认的终场，暂未取得更新结果。" : "Some games show a previously confirmed final. No newer result is available."}
+        </p>
+      )}
       {/* Keep a needed retry timer, not a visible "Live" label for old scores. */}
-      <div hidden={!showLiveRefresh}>
-        <LiveScoreRefresher hasLiveGames={pollNba || espnHasLiveGames} onRefresh={refreshGames} />
-      </div>
+      {refresher}
 
       {/* Live score ticker (only when live games — high-signal real-time element) */}
       {hasLiveGames && (
@@ -384,75 +724,48 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
             </div>
           )}
 
-          {liveNow.length > 0 && (
-            <div>
-              <div className="flex items-center gap-3 mb-3">
-                <h2 className={`text-[10px] font-mono uppercase tracking-[0.25em] flex items-center gap-2 ${staleNba ? "text-text-secondary" : "text-success"}`}>
-                  {!staleNba && <span className="relative flex h-2 w-2">
-                    <span className="absolute inline-flex h-full w-full rounded-full bg-success opacity-75 animate-ping" />
-                    <span className="relative inline-flex rounded-full h-2 w-2 bg-success" />
-                  </span>}
-                  {staleNba ? (isZh ? "上次比分" : "Last known scores") : t.home.liveNow}
-                </h2>
-                <span className={`h-px flex-1 ${staleNba ? "bg-border" : "bg-success/30"}`} />
-                <span className={`text-[10px] font-mono tabular-nums ${staleNba ? "text-text-secondary" : "text-success/80"}`}>
-                  {liveNow.length} {isZh ? "场比赛" : liveNow.length === 1 ? "game" : "games"}
-                  {pollNba && <span className="text-text-secondary/60 ml-2">· {staleNba
-                    ? (isZh ? "自动重试" : "auto retry") : (isZh ? "自动刷新" : "auto")}</span>}
-                </span>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                {liveNow.map((game) => (
-                  <GameCard key={game.gameId} game={game} stale={staleNba} />
-                ))}
-              </div>
-            </div>
-          )}
-
-          {upcoming.length > 0 && (
-            <div>
-              <div className="flex items-center gap-3 mb-3">
-                <h2 className="text-[10px] font-mono uppercase tracking-[0.25em] text-text-secondary flex items-center gap-2">
-                  <span className="inline-block w-1.5 h-1.5 rounded-full bg-accent" />
-                  {t.common.upcoming}
-                </h2>
-                <span className="h-px flex-1 bg-border" />
-                <span className="text-[10px] font-mono tabular-nums text-text-secondary/70">
-                  {upcoming.length} {isZh ? "场比赛" : upcoming.length === 1 ? "game" : "games"}
-                </span>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                {upcoming.map((game) => (
-                  <GameCard key={game.gameId} game={game} />
-                ))}
-              </div>
-            </div>
-          )}
-
-          {final.length > 0 && (
-            <div>
-              <div className="flex items-center gap-3 mb-3">
-                <h2 className="text-[10px] font-mono uppercase tracking-[0.25em] text-text-secondary flex items-center gap-2">
-                  <span className="inline-block w-1.5 h-1.5 rounded-full bg-text-secondary/50" />
-                  {t.common.final}
-                </h2>
-                <span className="h-px flex-1 bg-border" />
-                <span className="text-[10px] font-mono tabular-nums text-text-secondary/70">
-                  {final.length} {isZh ? "场比赛" : final.length === 1 ? "game" : "games"}
-                </span>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                {final.map((game) => (
-                  <GameCard key={game.gameId} game={game} />
-                ))}
-              </div>
-            </div>
-          )}
+          {/* Keep keyed cards mounted when they move between status groups. */}
+          <GameFocusGrid scope={requestKey}
+            arrangement={JSON.stringify(cardGroups.map(({ id, rows }) => [id, rows.map(({ gameId }) => gameId)]))}>
+            {cardGroups.flatMap(({ id, rows, title }, index) => {
+              const live = id === "live";
+              const stale = id === "last-known";
+              const tracking = live || stale;
+              return [
+                <div key={`heading:${id}`} className={`col-span-full flex items-center gap-3 -mb-1${index ? " mt-2" : ""}`}>
+                  <h2 className={`text-[10px] font-mono uppercase tracking-[0.25em] flex items-center gap-2 ${live ? "text-success" : "text-text-secondary"}`}>
+                    {live && <span className="relative flex h-2 w-2">
+                      <span className="absolute inline-flex h-full w-full rounded-full bg-success opacity-75 animate-ping" />
+                      <span className="relative inline-flex rounded-full h-2 w-2 bg-success" />
+                    </span>}
+                    {!tracking && <span className={`inline-block w-1.5 h-1.5 rounded-full ${id === "upcoming" ? "bg-accent" : "bg-text-secondary/50"}`} />}
+                    {title}
+                  </h2>
+                  <span className={`h-px flex-1 ${live ? "bg-success/30" : "bg-border"}`} />
+                  <span className={`text-[10px] font-mono tabular-nums ${live ? "text-success/80" : stale ? "text-text-secondary" : "text-text-secondary/70"}`}>
+                    {rows.length} {isZh ? "场比赛" : rows.length === 1 ? "game" : "games"}
+                    {tracking && pollNba && <span className="text-text-secondary/60 ml-2">· {stale
+                      ? (staleNba ? (isZh ? "自动重试" : "auto retry") : (isZh ? "自动核验" : "auto checking"))
+                      : (isZh ? "自动刷新" : "auto")}</span>}
+                  </span>
+                </div>,
+                ...rows.map(game => {
+                  const observedAt = tracking ? observations[game.gameId]?.observedAt : undefined;
+                  return <GameCard key={scoreIdentity(game) ?? game.gameId} game={game} stale={tracking ? stale : undefined}
+                    observedAt={clock && observedAt !== undefined && observedAt <= clock.now ? observedAt : undefined} />;
+                }),
+              ];
+            })}
+          </GameFocusGrid>
         </div>
       ) : espn?.state === "ready" ? (
-        <EspnScoreboard view={espn} stale={staleEspn} />
+        <EspnScoreboard view={espn} stale={espnDisplayStale} />
       ) : hasMatchingResults && planned?.state === "snapshot" ? (
         <PlannedFixtureSection view={planned} />
+      ) : pollNba ? (
+        <p role="status" className="py-12 text-center text-sm text-text-secondary">
+          {isZh ? "比分仍在核验，暂无法确认。" : "Scores are still being checked and are not yet confirmed."}
+        </p>
       ) : (
         <div className="flex flex-col items-center justify-center py-12 text-text-secondary">
           <svg viewBox="0 0 80 80" className="w-16 h-16 mb-4 opacity-20">
@@ -512,7 +825,7 @@ export default function GamesList({ selectedDate, initialGames, isToday, timeZon
         </div>
       )}
 
-      {espnSupplemental && espn?.state === "ready" && <EspnScoreboard view={espn} supplemental stale={staleEspn} />}
+      {espnSupplemental && espn?.state === "ready" && <EspnScoreboard view={espn} supplemental stale={espnDisplayStale} />}
       {isToday && !espn && <TodayStars />}
     </>
   );

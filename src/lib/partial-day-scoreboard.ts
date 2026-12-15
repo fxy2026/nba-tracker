@@ -100,16 +100,27 @@ function counts(keys: readonly (string | null)[]): Map<string, number> {
 
 /** A unique identity on each side is required. ESPN's postseason flag cannot
  * establish the exact NBA phase, so only regular-season rows are comparable. */
-export function remainingEspnGames(espn: readonly EspnScoreGame[], finals: readonly ArchivedFinalIdentity[]): EspnScoreGame[] {
-  const official = counts(finals.map(game => game.phase === "regular"
+export function matchedEspnFinals<T extends Pick<ArchivedFinalIdentity, "season" | "phase" | "gameDateTimeUTC" | "awayTeamId" | "homeTeamId">>(
+  espn: readonly EspnScoreGame[], finals: readonly T[],
+): ReadonlyMap<EspnScoreGame, T> {
+  const officialKeys = finals.map(game => game.phase === "regular"
     ? matchKey(Number(game.season.slice(0, 4)) + 1, game.gameDateTimeUTC, game.awayTeamId, game.homeTeamId)
-    : null));
+    : null);
+  const official = counts(officialKeys);
   const keys = espn.map(game => game.seasonType === 2
     ? matchKey(game.seasonYear, game.tipoffUTC, teamId(game.away), teamId(game.home))
     : null);
   const provider = counts(keys);
-  return espn.filter((_game, i) => {
-    const key = keys[i];
-    return key === null || official.get(key) !== 1 || provider.get(key) !== 1;
+  const pairs = new Map<EspnScoreGame, T>();
+  keys.forEach((key, i) => {
+    if (key !== null && official.get(key) === 1 && provider.get(key) === 1) {
+      pairs.set(espn[i], finals[officialKeys.indexOf(key)]);
+    }
   });
+  return pairs;
+}
+
+export function remainingEspnGames(espn: readonly EspnScoreGame[], finals: readonly ArchivedFinalIdentity[]): EspnScoreGame[] {
+  const paired = matchedEspnFinals(espn, finals);
+  return espn.filter(game => !paired.has(game));
 }

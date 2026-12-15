@@ -61,6 +61,11 @@ function deferred<T>() {
   const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
   return { promise, resolve, reject };
 }
+function enableLiveClock() {
+  const listeners = { addEventListener: vi.fn(), removeEventListener: vi.fn() };
+  vi.stubGlobal("document", { visibilityState: "visible", ...listeners });
+  vi.stubGlobal("window", listeners);
+}
 const response = (data: unknown, ok = true) => ({ ok, json: () => Promise.resolve(data) }) as Response;
 const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 const game = (gameId = "0022500001", gameStatus = 1): ScheduleGame => ({
@@ -95,12 +100,16 @@ afterEach(() => {
 
 describe("canonical live games after midnight", () => {
   const props = { selectedDate: "2026-03-01", timeZone: "America/New_York", initialGames: [game("0022500001", 2)], isToday: false };
+  const initialLiveObservations = {
+    "0022500001": { source: "scoreboard" as const, observedAt: Date.parse("2026-03-02T05:10:00Z") - 1 },
+  };
   beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date("2026-03-02T05:10:00Z")); });
 
   it("keeps polling, ticker and auto label when a pinned live day becomes yesterday, then stops at final", async () => {
-    const today = render({ ...props, isToday: true });
+    enableLiveClock();
+    const today = render({ ...props, initialLiveObservations, isToday: true });
     expect(today.find(node => node.type === LiveScoreRefresher)?.props.hasLiveGames).toBe(true);
-    const overnight = render(props);
+    const overnight = render({ ...props, initialLiveObservations });
     expect(overnight.find(node => node.type === LiveScoreRefresher)?.props.hasLiveGames).toBe(true);
     expect(overnight.some(node => node.type === ScoreTicker)).toBe(true);
     expect(overnight.some(node => Array.isArray(node.props.children) && node.props.children.includes("auto"))).toBe(true);
@@ -223,9 +232,16 @@ describe("score loading after video replay retirement", () => {
 
 describe("scores belong to the selected calendar date", () => {
   it("hides old cards, summaries, ticker, and polling before the new date effect and after its failure", async () => {
-    const initialGames = [game("old-live", 2), game("old-upcoming", 1), game("old-final", 3)];
-    const first = render({ initialGames, isToday: true });
-    expect(cardIds(first)).toEqual(["old-live", "old-upcoming", "old-final"]);
+    const oldLive = "0022500001", newLive = "0022500002";
+    const now = Date.parse("2026-03-02T01:00:00Z");
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] }); vi.setSystemTime(now);
+    enableLiveClock();
+    const initialGames = [game(oldLive, 2), game("old-upcoming", 1), game("old-final", 3)];
+    const initialLiveObservations = { [oldLive]: { source: "scoreboard" as const, observedAt: now - 1 } };
+    const initial = { initialGames, initialLiveObservations, isToday: true };
+    render(initial); // Commit the local age check before reading the seeded live view.
+    const first = render(initial);
+    expect(cardIds(first)).toEqual([oldLive, "old-upcoming", "old-final"]);
     expect(first.some(node => node.type === ScoreTicker)).toBe(true);
     expect(first.some(node => node.props.href === "/game/old-final")).toBe(true);
 
@@ -250,11 +266,14 @@ describe("scores belong to the selected calendar date", () => {
     (error.props.action as { onClick: () => void }).onClick();
     expect(isLoading(render(props))).toBe(true);
     expect(scores()[1].url).toContain("date=2026-03-02&");
-    scores()[1].reply.resolve(response({ data: [game("new-live", 2)] })); await settle();
+    scores()[1].reply.resolve(response({ data: [game(newLive, 2)],
+      liveObservations: { [newLive]: { source: "scoreboard", observedAt: now - 1 } },
+    })); await settle();
+    render(props); // Sample the newly matched response, not the old seed.
     const recovered = render(props);
-    expect(cardIds(recovered)).toEqual(["new-live"]);
+    expect(cardIds(recovered)).toEqual([newLive]);
     expect(recovered.find(node => node.type === LiveScoreRefresher)?.props.hasLiveGames).toBe(true);
-    expect(recovered.find(node => node.type === ScoreTicker)?.props.games).toEqual([expect.objectContaining({ gameId: "new-live" })]);
+    expect(recovered.find(node => node.type === ScoreTicker)?.props.games).toEqual([expect.objectContaining({ gameId: newLive })]);
   });
 
   it.each([false, true])("does not borrow the previous date's error before its effect (cached scores: %s)", async hasScores => {

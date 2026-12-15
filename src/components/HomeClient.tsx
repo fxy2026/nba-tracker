@@ -5,7 +5,7 @@ import { useSearchParams, useRouter } from "next/navigation";
 import { ChevronLeft } from "lucide-react";
 import DateNav from "./DateNav";
 import FollowStrip from "./FollowStrip";
-import GamesList from "./GamesList";
+import GamesList, { type LiveObservations } from "./GamesList";
 import HomeExtra from "./HomeExtra";
 import SeasonProgress from "./SeasonProgress";
 import StandingsMini from "./StandingsMini";
@@ -21,6 +21,7 @@ import type { ScheduleGame } from "@/lib/nba-contracts";
 interface HomeClientProps {
   initialDate: string;
   initialGames?: ScheduleGame[];
+  initialLiveObservations?: LiveObservations;
   // Server-rendered supplemental content stays after the selected games.
   afterGames?: ReactNode;
   // Whether initialDate was the server's ET-today. Used as the server-stable
@@ -29,7 +30,7 @@ interface HomeClientProps {
   initialIsToday: boolean;
 }
 
-export default function HomeClient({ initialDate, initialGames, initialIsToday, afterGames }: HomeClientProps) {
+export default function HomeClient({ initialDate, initialGames, initialLiveObservations, initialIsToday, afterGames }: HomeClientProps) {
   const { t } = useLocale();
   const searchParams = useSearchParams();
   const router = useRouter();
@@ -110,6 +111,7 @@ export default function HomeClient({ initialDate, initialGames, initialIsToday, 
         timeZone={chosenTimeZone}
         selectedDate={selectedDate}
         initialGames={gamesTimeZone === "America/New_York" && selectedDate === initialDate ? initialGames : undefined}
+        initialLiveObservations={gamesTimeZone === "America/New_York" && selectedDate === initialDate ? initialLiveObservations : undefined}
         readyToFetch={mounted}
         isToday={isToday}
       />

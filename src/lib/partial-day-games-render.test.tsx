@@ -70,6 +70,7 @@ const reply = (data: ReturnType<typeof game>[], espn?: EspnScoreboardView, espnS
   archivedFinalIdentities?: unknown) =>
   ({ok:true,json:async()=>({data,espn,espnSupplemental,archivedFinalGameIds,archivedFinalIdentities})}) as Response;
 const fetcher = vi.fn<typeof fetch>();
+const clockCleanups: (() => void)[] = [];
 const settle = async () => { for(let i=0;i<12;i++)await Promise.resolve(); };
 const mismatch = (id:string) => "https://www.espn.com/nba/game/_/gameId/"+id;
 
@@ -96,9 +97,132 @@ beforeEach(()=>{
   fetcher.mockReset();
   vi.stubGlobal("fetch",fetcher);
 });
-afterEach(()=>{vi.unstubAllGlobals();vi.useRealTimers();});
+afterEach(()=>{clockCleanups.splice(0).forEach(cleanup=>cleanup());vi.unstubAllGlobals();vi.useRealTimers();});
 
 describe("separate NBA and supplemental ESPN groups",()=>{
+  it.each(["en", "zh"] as const)("does not replace a confirmed final by a matching LIVE from a different worker (%s)", async locale => {
+    hooks.locale=locale;
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-15T05:00:00.000Z"));
+    const delayed=sameGame("90001",{status:"live",statusText:"Q2 6:04"});
+    const different=sameGame("90002",{status:"live",statusText:"Q4",tipoffUTC:"2026-12-15T04:00:00.000Z"});
+    const fallback={...provider(date,sg,"90001",new Date().toISOString()),games:[delayed,different]};
+    const corrected={...newFinal,awayTeam:{...newFinal.awayTeam,score:116}};
+    fetcher.mockResolvedValueOnce(reply([newFinal])).mockResolvedValueOnce(reply([corrected]))
+      .mockResolvedValueOnce(reply([],fallback)).mockResolvedValueOnce(reply([], {...fallback,games:[delayed]}))
+      .mockResolvedValueOnce(reply([{...newFinal,awayTeam:{...newFinal.awayTeam,score:114}}]));
+    start();await settle();
+    refresh(render().tree);await settle();
+    expect(render().html).toContain('data-away="116"');
+    for (const alsoDifferent of [true,false]) {
+      refresh(render().tree);await settle();
+      const result=render();
+      expect(result.html).not.toContain(mismatch("90001"));
+      expect(result.html.includes(mismatch("90002"))).toBe(alsoDifferent);
+      expect(result.html).toContain('data-away="116"');
+      expect(result.html).not.toContain(locale==="zh"?"场已保存的 NBA 终场":"archived NBA finals");
+      expect(result.html).toContain(locale==="zh"?"上次确认的终场":"previously confirmed final");
+      expect(result.html).not.toContain(locale==="zh"?"未列出比赛":"ESPN lists no games");
+      expect(result.html).not.toContain("Q2 6:04");
+      if (alsoDifferent) {
+        expect(result.html).toContain("Q4");
+        expect(result.html).toContain(fallback.retrievedAtUTC);
+      }
+    }
+    refresh(render().tree);await settle();
+    const restored=render().html;
+    expect(restored).toContain('data-away="114"');
+    expect(restored).not.toContain(locale==="zh"?"上次确认的终场":"previously confirmed final");
+    expect(fetcher).toHaveBeenCalledTimes(5);
+  });
+
+  it("keeps an independently confirmed final visible when conflicting sources leave no usable fallback",async()=>{
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-15T05:00:00.000Z"));
+    const unavailable={...provider(),state:"unavailable" as const,games:[]};
+    fetcher.mockResolvedValueOnce(reply([newFinal])).mockResolvedValueOnce(reply([],unavailable));
+    start();await settle();
+    refresh(render().tree);await settle();
+    const {html}=render();
+    expect(html).toContain('data-away="115"');
+    expect(html).toContain("previously confirmed final");
+    expect(html).not.toContain("archived NBA finals");
+    expect(html).not.toContain("ESPN lists no games");
+    expect(html).toContain("Refresh failed");
+  });
+
+  it.each([
+    ["different season", {seasonYear:2026}],
+    ["postseason", {seasonType:3 as const}],
+    ["different time", {tipoffUTC:"2026-12-15T02:31:00Z"}],
+    ["ESPN final", {status:"final" as const,statusText:"Final"}],
+    ["different teams", {away:provider().games[0].home,home:provider().games[0].away}],
+  ] as const)("keeps an unmatched provider event independent: %s", async (_reason, patch) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-15T05:00:00.000Z"));
+    const other=sameGame("90001",{status:"live",statusText:"Q2",...patch});
+    fetcher.mockResolvedValueOnce(reply([newFinal])).mockResolvedValueOnce(reply([],{...provider(),games:[other]}));
+    start();await settle();
+    refresh(render().tree);await settle();
+    const {html}=render();
+    expect(html).toContain(mismatch("90001"));
+    expect(html).not.toContain("previously confirmed final");
+  });
+
+  it("requires exactly one matching occurrence in both sources, and a valid NBA identity",async()=>{
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-15T05:00:00.000Z"));
+    const one=sameGame("90001",{status:"live",statusText:"Q2"});
+    const two=sameGame("90002",{status:"live",statusText:"Q2"});
+    for(const [nba,events] of [
+      [[newFinal,{...newFinal,homeTeam:{...newFinal.homeTeam,score:108}}],[one]],
+      [[newFinal,{...newFinal,gameId:savedId,gameStatus:2,gameStatusText:"Q2"}],[one]],
+      [[newFinal],[one,two]],
+      [[newFinal,{...newFinal,gameId:savedId}],[one]],
+      [[{...newFinal,awayTeam:{...newFinal.awayTeam,teamTricode:"NYK"}}],[one]],
+      [[{...newFinal,gameId:"0022599998"}],[one]],
+      [[{...newFinal,gameStatus:2,gameStatusText:"Q3"}],[one]],
+    ] as const) {
+      hooks.values=[];
+      fetcher.mockResolvedValueOnce(reply([...nba])).mockResolvedValueOnce(reply([], {...provider(),games:[...events]}));
+      const cleanup=start();await settle();
+      refresh(render().tree);await settle();
+      const {html}=render();
+      for (const event of events) expect(html).toContain(mismatch(event.eventId));
+      expect(html).not.toContain("previously confirmed final");
+      if (typeof cleanup==="function") cleanup();
+    }
+  });
+
+  it("does not use a previous ID to silence an ambiguous new live game in the same slot",async()=>{
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-15T05:00:00.000Z"));
+    const one=sameGame("90001",{status:"live",statusText:"Q2"});
+    const distinct={...newFinal,gameId:savedId,gameStatus:2,gameStatusText:"Q2"};
+    fetcher.mockResolvedValueOnce(reply([newFinal]))
+      .mockResolvedValueOnce(reply([distinct],{...provider(),games:[one]},true,[]));
+    start();await settle();
+    refresh(render().tree);await settle();
+    expect(render().html).toContain(mismatch("90001"));
+    expect(render().html).not.toContain("previously confirmed final");
+  });
+
+  it("never applies a previous timezone's terminal state to another worker response", async()=>{
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-15T05:00:00.000Z"));
+    const providerDate="2026-12-14";
+    const delayed=sameGame("90001",{status:"live",statusText:"Q2"});
+    const next={...provider(providerDate,ny),games:[delayed]};
+    fetcher.mockResolvedValueOnce(reply([newFinal])).mockResolvedValueOnce(reply([],next));
+    const cleanup=start();await settle();
+    if(typeof cleanup==="function")cleanup();
+    start(providerDate,ny);await settle();
+    const {html}=render(providerDate,ny);
+    expect(html).toContain(mismatch("90001"));
+    expect(html).not.toContain('href="/game/'+otherId+'"');
+    expect(html).not.toContain("previously confirmed final");
+  });
+
   it.each(["en","zh"] as const)("shows both sources and separate links in %s",async locale=>{
     hooks.locale=locale;
     fetcher.mockResolvedValue(reply([game(savedId)],provider(),true));
@@ -356,10 +480,16 @@ describe("separate NBA and supplemental ESPN groups",()=>{
     vi.setSystemTime(new Date("2026-12-15T12:00:00Z"));
     const playable={...newFinal,gameStatus:2,gameStatusText:"Q2 9:03"};
     const pending=Promise.withResolvers<Response>();
-    fetcher.mockResolvedValueOnce(reply([playable]))
-      .mockRejectedValueOnce(new Error("offline"))
-      .mockReturnValueOnce(pending.promise);
+    const clockEnvironment = { addEventListener: vi.fn(), removeEventListener: vi.fn() };
+    vi.stubGlobal("document", { visibilityState: "visible", ...clockEnvironment });
+    vi.stubGlobal("window", clockEnvironment);
+    fetcher.mockResolvedValueOnce(new Response(JSON.stringify({
+      data: [playable], liveObservations: { [otherId]: {source:"scoreboard", observedAt:Date.now()-1} },
+    }))).mockRejectedValueOnce(new Error("offline")).mockReturnValueOnce(pending.promise);
     start(); await settle();
+    render();
+    const cleanupClock=hooks.effects[1]();
+    if (cleanupClock) clockCleanups.push(cleanupClock);
     const before=render();
     expect(children(before.tree).some(node=>node.type===ScoreTicker)).toBe(true);
     refresh(before.tree); await settle();

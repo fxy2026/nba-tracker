@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 vi.mock("server-only", () => ({}));
 import { NextRequest } from "next/server";
 const { getFullSchedule, getGamesByDate, getTodayScoreboard } = vi.hoisted(() => ({ getFullSchedule: vi.fn(), getGamesByDate: vi.fn(), getTodayScoreboard: vi.fn() }));
-vi.mock("@/lib/api", () => ({ getFullSchedule, getGamesByDate, getTodayScoreboard, getScheduleCoverage: () => null, getScoreboardSourceDate: () => null, formatDate: () => "2026-10-02" }));
+vi.mock("@/lib/api", () => ({ getFullSchedule, getGamesByDate, getTodayScoreboard, getScheduleLiveObservedAt: () => null, getScoreboardLiveObservedAt: () => null, getWithheldScheduleLiveGames: () => [], getWithheldScheduleFinals: () => [], getScheduleCoverage: () => null, getScoreboardSourceDate: () => null, formatDate: () => "2026-10-02" }));
 import { GET } from "./route";
 const game = { gameId: "9401810012", gameStatus: 3, gameStatusText: "Final", gameDateTimeUTC: "2026-06-14T00:30:00Z", homeTeam: {}, awayTeam: {} };
 beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date("2026-10-02T12:00:00Z")); vi.clearAllMocks(); getFullSchedule.mockResolvedValue([{ gameDate: "", games: [game] }]); getGamesByDate.mockResolvedValue([]); getTodayScoreboard.mockResolvedValue([]); });
@@ -13,7 +13,7 @@ it("adds empty-state navigation with exactly one existing schedule read", async 
   expect(await response.json()).toMatchObject({ data: [], navigation: { latestFinalDate: "2026-06-14", nextScheduledDate: null } });
   expect(getFullSchedule).toHaveBeenCalledTimes(1);
   expect(getGamesByDate).not.toHaveBeenCalled();
-  expect(response.headers.get("Cache-Control")).toContain("s-maxage=300");
+  expect(response.headers.get("Cache-Control")).toBe("no-store");
 });
 it("keeps nonempty response compatible and preserves synthetic IDs", async () => {
   const response = await GET(new NextRequest("https://example.test/api/games?date=2026-06-13&tz=America/New_York"));

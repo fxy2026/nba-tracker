@@ -118,6 +118,7 @@ describe("unverified scoreboard day recovery", () => {
 
 describe("verified ET day authority", () => {
   it("keeps the matching-source nonempty scoreboard fast path without loading the schedule", async () => {
+    vi.setSystemTime(new Date("2026-03-02T04:59:00Z")); // Same ET date, after all fixture tipoffs.
     source.sourceDate = currentDate; source.live.mockResolvedValue(current.games.map(scoreboard));
     const response = await GET(request()); const body = await response.json();
     expect(body.data.map((game: ScheduleGame) => game.gameId)).toEqual(current.games.map(game => game.gameId));
