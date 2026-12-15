@@ -58,9 +58,14 @@ Quarter-end summaries are outside the timed-row tables and have no clock field;
 00:00 is never fabricated. Every row/summary links to its exact PDF page, and
 both languages clearly explain scope and limitations.
 
-All 87 recovered player boxes and four career archives retain their exact bytes.
-Tests pin the 91-file preservation manifest, approved facts, PDF hash, canonical
-identity, counts/order/decimal clocks, endpoints, strict scope, plausible-content
+The 2026-10-03 preservation manifest still pins all 91 original file hashes.
+All 87 recovered player boxes are checked byte for byte. For the four career
+archives, the [2026-10-07 normalization](player-career-archives.md) added eight
+fields per season from existing Per Game captures. Tests verify each addition
+against the captured player, season and team, then remove only those exact
+field bytes in memory and check the original file hash. The score facts and
+review evidence are unchanged. Tests also pin the PDF hash, canonical identity,
+counts/order/decimal clocks, endpoints, strict scope, plausible-content
 tampering, live-vs-archive separation and both localized renderings.
 
 ## Score trend chart
