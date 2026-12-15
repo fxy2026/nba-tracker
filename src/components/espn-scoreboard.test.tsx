@@ -1,9 +1,15 @@
+import type { ComponentProps } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, expect, it, vi } from 'vitest';
 import type { EspnScoreboardView } from '@/lib/espn-scoreboard';
 const state = vi.hoisted(() => ({ locale: 'zh' }));
 vi.mock('./LocaleProvider', () => ({ useLocale: () => ({ locale: state.locale }) }));
 vi.mock('./TeamLogo', () => ({ default: ({ tricode }: { tricode: string }) => <span>{tricode}</span> }));
+// Keep Next's rendered anchor; expose the non-DOM prefetch setting to this test.
+vi.mock('next/link', async original => {
+  const { default: Link } = await original<typeof import('next/link')>();
+  return { default: (props: ComponentProps<typeof Link>) => <Link {...props} data-prefetch={String(props.prefetch)} /> };
+});
 import EspnScoreboard from './EspnScoreboard';
 const fixture = (): EspnScoreboardView => ({ source: 'espn', state: 'ready', date: '2026-10-05', timeZone: 'Asia/Shanghai', retrievedAtUTC: '2026-10-05T05:19:00Z', games: [{
   source: 'espn', eventId: '401914127', key: 'espn:401914127', tipoffUTC: '2026-10-04T23:00:00Z', seasonYear: 2027, seasonType: 1, status: 'final', statusText: 'Final',
@@ -24,4 +30,101 @@ it('does not turn unplayed scores into 0–0 or display a final badge', () => {
 it('renders unavailable distinctly from a validated empty day', () => {
   const view = fixture(); view.games = []; const empty = renderToStaticMarkup(<EspnScoreboard view={view} />); expect(empty).toContain('未列出比赛');
   view.state = 'unavailable'; const failed = renderToStaticMarkup(<EspnScoreboard view={view} />); expect(failed).toContain('无法确认'); expect(failed).not.toContain('未列出比赛');
+});
+
+it.each(['zh', 'en'])('offers accessible team links in away/home order without prefetching in %s', locale => {
+  state.locale = locale;
+  const view = fixture();
+  const game = view.games[0];
+  game.away.name = 'Utah Jazz ' + 'Long name '.repeat(8);
+  const html = renderToStaticMarkup(<EspnScoreboard view={view} />);
+  const links = html.match(/<a\b[^>]*>/g) ?? [];
+  expect(links).toHaveLength(3);
+  for (const [index, team] of [game.away, game.home].entries()) {
+    expect(links[index]).toContain(`href="/team/${team.tricode}"`);
+    expect(links[index]).toContain(`aria-label="${team.tricode} · ${team.name}`);
+    expect(links[index]).toContain((locale === 'zh' ? ['客队', '主队'] : ['away team', 'home team'])[index]);
+    expect(links[index]).toContain('data-prefetch="false"');
+    expect(links[index]).toContain('min-h-[44px]');
+    expect(links[index]).toContain('min-w-[44px]');
+    expect(links[index]).not.toMatch(/target=|tabindex="-1"/i);
+  }
+  expect(links[2]).toContain(`href="${game.sourceUrl}"`);
+  expect(links[2]).toContain('target="_blank"');
+  expect(html).toContain(view.retrievedAtUTC);
+});
+
+it.each([
+  ['9', 'GSW', 'GS'], ['3', 'NOP', 'NO'], ['18', 'NYK', 'NY'],
+  ['24', 'SAS', 'SA'], ['26', 'UTA', 'UTAH'], ['27', 'WAS', 'WSH'],
+])('recognizes verified ESPN alias %s / %s / %s independently of the game URL', (id, tricode, abbreviation) => {
+  const view = fixture();
+  view.games[0].sourceUrl = null;
+  Object.assign(view.games[0].away, { id, tricode, abbreviation, name: 'Visiting team' });
+  const html = renderToStaticMarkup(<EspnScoreboard view={view} />);
+  expect(html).toContain(`href="/team/${tricode}"`);
+  expect(html).not.toContain('target="_blank"');
+});
+
+it.each([
+  ['999', null, 'INT'], ['999', 'UTA', 'UTAH'], ['26', null, 'UTAH'],
+  ['26', 'GSW', 'GS'], ['26', 'UTA', 'GS'], ['26', 'UTA', 'DEN'],
+  ['26', 'UTA', 'UNKNOWN'], ['26', 'XYZ', 'XYZ'], ['constructor', 'UTA', 'UTAH'],
+])('keeps unresolved or conflicting identities as text: %s / %s / %s', (id, tricode, abbreviation) => {
+  const view = fixture();
+  Object.assign(view.games[0].away, { id, tricode, abbreviation });
+  const html = renderToStaticMarkup(<EspnScoreboard view={view} />);
+  expect(html).toContain(`title="Utah Jazz">${abbreviation}</span>`);
+  expect(html.match(/href="\/team\/[^"]+"/g)).toEqual(['href="/team/DEN"']);
+  expect(html).toContain(`href="${view.games[0].sourceUrl}"`);
+});
+
+it('clears the sticky date strip and adds an outline-only margin when the mobile bar is hidden', () => {
+  const html = renderToStaticMarkup(<EspnScoreboard view={fixture()} />);
+  const cardClasses = html.match(/<article\b[^>]*class="([^"]+)"/)?.[1].split(' ') ?? [];
+  expect(cardClasses).toContain('[&amp;_a]:scroll-mt-[calc(5rem+env(safe-area-inset-top,0px))]');
+  // Mobile scroll padding already covers the fixed navigation and outline.
+  expect(cardClasses.filter(className => /scroll-m[by]-/.test(className)))
+    .toEqual(['sm:[&amp;_a]:scroll-mb-[8px]']);
+});
+
+it.each([
+  ['zh', true, true], ['en', true, false], ['zh', false, true], ['en', false, false],
+] as const)('preserves the %s source panel with supplemental=%s and stale=%s', (locale, supplemental, stale) => {
+  state.locale = locale;
+  const view = fixture();
+  view.games.push({
+    ...view.games[0], eventId: '401914128', key: 'espn:401914128',
+    seasonType: 2, status: 'final',
+    sourceUrl: 'https://www.espn.com/nba/game/_/gameId/401914128',
+  });
+  view.games[0].status = 'live';
+  view.games[0].statusText = 'Q2 08:03';
+  const html = renderToStaticMarkup(<EspnScoreboard view={view} supplemental={supplemental} stale={stale} />);
+  const zh = locale === 'zh';
+  expect(html).toContain(supplemental ? (zh ? 'ESPN 备用比分' : 'ESPN supplemental scores') : (zh ? 'ESPN 当日比分' : 'ESPN daily scores'));
+  expect(html).toContain(zh ? '在站内查看 NBA 官方终场比分' : 'View final scores from NBA.com');
+  expect(html).toContain('aria-expanded="false"');
+  if (stale) {
+    expect(html).toContain(zh ? '上次状态：进行中' : 'Last known: in progress');
+    expect(html).not.toContain('Q2 08:03');
+  } else {
+    expect(html).toContain('Q2 08:03');
+  }
+  expect(html.match(/href="\/team\/[^"]+"/g)).toEqual([
+    'href="/team/UTA"', 'href="/team/DEN"', 'href="/team/UTA"', 'href="/team/DEN"',
+  ]);
+  expect(html.match(/target="_blank"/g)).toHaveLength(2);
+  expect(html).toContain(view.retrievedAtUTC);
+});
+
+it.each(['zh', 'en'] as const)('does not add entries to a missing or empty supplement in %s', (locale) => {
+  state.locale = locale;
+  const view = fixture();
+  view.games = [];
+  expect(renderToStaticMarkup(<EspnScoreboard view={view} supplemental />)).toBe('');
+  view.state = 'unavailable';
+  const html = renderToStaticMarkup(<EspnScoreboard view={view} supplemental />);
+  expect(html).toContain(locale === 'zh' ? '已确认的 NBA 记录仍可查看' : 'Confirmed NBA records remain visible');
+  expect(html).not.toContain('href=');
 });
