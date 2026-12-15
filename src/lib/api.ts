@@ -1,4 +1,4 @@
-import { coverageFromOfficialSchedule, validOfficialScheduleEnvelope, normalizeScheduleCoverage, type CanonicalScheduleCoverage } from './schedule-coverage';
+import { coverageFromOfficialSchedule, normalizeScheduleCoverage, validOfficialScheduleEnvelope, type CanonicalScheduleCoverage } from './schedule-coverage';
 import observedFinalRecords from '@/data/observed-final-games.json';
 import { observedFinalsToSchedule, mergeObservedFinalSchedule } from './observed-final-schedule';
 // NBA Official CDN API — completely free, no key needed
@@ -127,30 +127,69 @@ export async function getTodayScoreboard(): Promise<NbaGame[]> {
   return filtered;
 }
 
-// In-memory cache for the 11MB schedule — extended TTL + stale-while-revalidate
-let scheduleCache: { data: ScheduleDate[]; ts: number; coverage: CanonicalScheduleCoverage | null; revision: number } | null = null;
+// Keep when the NBA bytes were observed separate from when a worker loaded
+// them. A projected response can be served repeatedly by Next/CDN caches.
+const SCHEDULE_TTL = 2 * 60 * 60 * 1000;
+export const SCHEDULE_OBSERVED_AT_HEADER = "X-NBA-Schedule-Observed-At";
+interface ScheduleFeed {
+  seasonYear: string;
+  dates: ScheduleDate[];
+  coverage: CanonicalScheduleCoverage | null;
+  observedAt: number | null;
+}
+let scheduleCache: (ScheduleFeed & { loadedAt: number; revision: number }) | null = null;
 let scheduleRequestRevision = 0;
-const scheduleCoverage = new WeakMap<ScheduleDate[], CanonicalScheduleCoverage | null>();
-export function getScheduleCoverage(dates: ScheduleDate[]): CanonicalScheduleCoverage | null {
-  return scheduleCoverage.get(dates) ?? null;
-}
-function commitSchedule(data: ScheduleDate[], seasonYear: string, coverage: CanonicalScheduleCoverage | null, revision: number) {
-  // The data and its source evidence advance together; an older concurrent request
-  // cannot overwrite a newer response or attach its coverage to that response.
-  if (!scheduleCache || revision >= scheduleCache.revision) {
-    scheduleCache = { data, ts: Date.now(), coverage, revision };
-    scheduleCoverage.set(data, coverage);
-    scheduleSeasonYear = seasonYear;
-  }
-  return { seasonYear: scheduleSeasonYear ?? seasonYear, dates: scheduleCache.data, coverage: scheduleCache.coverage };
-}
-const SCHEDULE_TTL = 2 * 60 * 60 * 1000; // 2 hours (data changes infrequently)
 let scheduleInflight: Promise<ScheduleDate[]> | null = null;
-let scheduleRevalidating = false;
-// Failed refreshes retain the data timestamp and coverage. Throttle attempts
-// separately so every subsequent visit cannot retry an unavailable source.
-let scheduleNextBackgroundAttempt = 0;
-let scheduleSeasonYear: string | null = null;
+let nextProjectionAttempt = 0;
+const scheduleCoverage = new WeakMap<ScheduleDate[], Pick<ScheduleFeed, "coverage" | "observedAt">>();
+const liveScheduleObservations = new WeakMap<ScheduleGame, number>();
+type WithheldLiveGame = Readonly<Pick<ScheduleGame, "gameId" | "gameDateTimeUTC">>;
+const noWithheldLiveGames: readonly WithheldLiveGame[] = Object.freeze([]);
+const withheldLiveGames = new WeakMap<ScheduleDate[], readonly WithheldLiveGame[]>();
+const scheduleViews = new WeakMap<ScheduleDate[], { dates: ScheduleDate[]; builtAt: number; expiresAt: number }>();
+
+// Read-only identity/time only, for consumers deciding whether to use a
+// secondary source alongside other known games. Never returns old scores.
+export function getWithheldScheduleLiveGames(dates: ScheduleDate[]): readonly WithheldLiveGame[] {
+  return withheldLiveGames.get(dates) ?? noWithheldLiveGames;
+}
+export function getScheduleCoverage(dates: ScheduleDate[]): CanonicalScheduleCoverage | null {
+  const source = scheduleCoverage.get(dates);
+  return source && scheduleFreshSeconds(source.observedAt) ? source.coverage : null;
+}
+export function scheduleFreshSeconds(observedAt: number | null): number {
+  const now = Date.now();
+  return observedAt !== null && Number.isSafeInteger(observedAt) && observedAt > 0 && observedAt <= now
+    ? Math.max(0, Math.ceil((SCHEDULE_TTL - (now - observedAt)) / 1000)) : 0;
+}
+function readScheduleCache(): ScheduleFeed {
+  const { seasonYear, dates, coverage, observedAt } = scheduleCache!;
+  return { seasonYear, dates, coverage, observedAt };
+}
+function commitSchedule(data: ScheduleDate[], seasonYear: string, coverage: CanonicalScheduleCoverage | null,
+  observedAt: number | null, revision: number, fromRaw = false): ScheduleFeed {
+  const prior = scheduleCache;
+  // Neither an older request, an older season, nor the same old observation
+  // arriving from another worker can renew or displace newer evidence. Two
+  // actual downloads in the same millisecond can still advance by revision.
+  if (!prior || (coverage && observedAt !== null && revision >= prior.revision &&
+      (prior.observedAt === null || observedAt > prior.observedAt || (fromRaw && observedAt === prior.observedAt)) &&
+      (!prior.coverage || coverage.season >= prior.coverage.season))) {
+    scheduleCache = { dates: data, seasonYear, coverage, observedAt, loadedAt: Date.now(), revision };
+    scheduleCoverage.set(data, { coverage, observedAt });
+    scheduleViews.delete(data);
+    // The merging contract only carries finals from the baked archive for
+    // this season. A different season (or a synthetic ID) cannot borrow the
+    // source observation time of the newly covered league schedule.
+    if (coverage && observedAt !== null) {
+      for (const { games } of data) for (const game of games) {
+        if (game.gameStatus === 2 && /^00[1-6]\d{7}$/.test(game.gameId) &&
+            game.gameId.slice(3, 5) === coverage.season.slice(2, 4)) liveScheduleObservations.set(game, observedAt);
+      }
+    }
+  }
+  return readScheduleCache();
+}
 
 // 2026-07: NBA/Akamai cut non-browser clients off from cdn.nba.com's JSON
 // endpoints and blackholed the stats.nba.com schedule endpoints for
@@ -184,25 +223,104 @@ export function getRecorded2025SeasonSchedule(): ScheduleDate[] {
 
 const OBSERVED_FINAL_DATES = observedFinalsToSchedule(observedFinalRecords);
 
+function observedScheduleView(dates: ScheduleDate[]): ScheduleDate[] {
+  const now = Date.now();
+  const cached = scheduleViews.get(dates);
+  if (cached && now >= cached.builtAt && now < cached.expiresAt) return cached.dates;
+
+  let expiresAt = Infinity;
+  const withheld: WithheldLiveGame[] = [];
+  const readable = dates.flatMap(day => {
+    const games = day.games.filter(game => {
+      if (game.gameStatus !== 2) return true;
+      const observedAt = liveScheduleObservations.get(game);
+      if (observedAt !== undefined && scheduleFreshSeconds(observedAt)) {
+        expiresAt = Math.min(expiresAt, observedAt + SCHEDULE_TTL);
+        return true;
+      }
+      // After a wall-clock rollback, a future observation becomes readable
+      // at its original timestamp. Do not memoize that temporary hiding.
+      if (observedAt !== undefined && observedAt > now) expiresAt = Math.min(expiresAt, observedAt);
+      withheld.push(Object.freeze({ gameId: game.gameId, gameDateTimeUTC: game.gameDateTimeUTC }));
+      return false;
+    });
+    if (games.length === day.games.length) return [day]; // includes real empty-day evidence
+    return games.length ? [{ ...day, games }] : []; // suppression did not observe an empty day
+  });
+
+  // If the stale live record formerly occupied an independently verified
+  // final's ID, removing it must not remove that final along with it.
+  const view = withheld.length ? mergeObservedFinalSchedule(readable, OBSERVED_FINAL_DATES) : dates;
+  if (withheld.length) {
+    const source = scheduleCoverage.get(dates);
+    const coveredYear = source?.coverage?.season.slice(2, 4);
+    if (source && coveredYear && scheduleFreshSeconds(source.observedAt) &&
+        withheld.every(game => game.gameId.slice(3, 5) !== coveredYear)) {
+      scheduleCoverage.set(view, source);
+    }
+    const present = new Set(view.flatMap(day => day.games.map(game => game.gameId)));
+    withheldLiveGames.set(view, Object.freeze(withheld.filter(game => !present.has(game.gameId))));
+  }
+  scheduleViews.set(dates, { dates: view, builtAt: now, expiresAt });
+  return view;
+}
+
 function mergeWithArchive(live: ScheduleDate[], coveredSeason?: string): ScheduleDate[] {
   const seen = new Set(live.map((d) => d.gameDate.slice(0, 10)));
   const merged = [...live, ...ARCHIVE_FEED.dates.filter((d) => !seen.has(d.gameDate.slice(0, 10))).map(day => ({ ...day, games: day.games.filter(game => !coveredSeason || game.gameId.slice(3, 5) !== coveredSeason.slice(2, 4) || game.gameStatus === 3) })).filter(day => day.games.length > 0)];
   return mergeObservedFinalSchedule(merged.sort((a, b) => Date.parse(a.gameDate) - Date.parse(b.gameDate)), OBSERVED_FINAL_DATES);
 }
 
-function archiveFallbackFeed(): { seasonYear: string; dates: ScheduleDate[]; coverage: CanonicalScheduleCoverage | null } {
+function archiveFallbackFeed(): ScheduleFeed {
   if (!scheduleCache) {
     console.error("schedule: live sources unavailable — serving baked 2025-26 archive");
-    commitSchedule(mergeObservedFinalSchedule(ARCHIVE_FEED.dates, OBSERVED_FINAL_DATES), ARCHIVE_FEED.seasonYear, null, 0);
+    return commitSchedule(mergeObservedFinalSchedule(ARCHIVE_FEED.dates, OBSERVED_FINAL_DATES), ARCHIVE_FEED.seasonYear, null, null, 0);
   }
-  return { seasonYear: scheduleSeasonYear ?? ARCHIVE_FEED.seasonYear, dates: scheduleCache!.data, coverage: scheduleCache!.coverage };
+  return readScheduleCache();
+}
+
+// Keep independently readable game identities without treating a partial or
+// unclocked schedule as proof of an empty day. Never replace a known ID.
+function retainReadableSchedule(season: string, gameDates: unknown, revision: number, fromRaw: boolean): ScheduleFeed {
+  const prior = archiveFallbackFeed();
+  if (prior.observedAt !== null || revision < scheduleCache!.revision ||
+      !validOfficialScheduleEnvelope({ leagueSchedule: { seasonYear: season, gameDates } })) return prior;
+  const days = gameDates as RawScheduleDate[];
+  const seen = new Set(prior.dates.flatMap(day => day.games.map(game => game.gameId)));
+  const counts = new Map<string, number>();
+  for (const { games } of days) for (const { gameId } of games) counts.set(gameId, (counts.get(gameId) ?? 0) + 1);
+  const extra: ScheduleDate[] = [];
+  const observedAt = Date.now();
+  for (const day of days) {
+    const [month, date, year] = day.gameDate.slice(0, 10).split("/");
+    const games: ScheduleGame[] = [];
+    for (const game of day.games) {
+      if (seen.has(game.gameId) || counts.get(game.gameId) !== 1 || (!fromRaw && game.gameStatus === 2)) continue;
+      // +00:00 and Z identify the same instant. Validate on a copy without
+      // converting the saved value into new season-coverage evidence.
+      const utc = typeof game.gameDateTimeUTC === "string" ? game.gameDateTimeUTC.replace(/\+00:00$/, "Z") : "";
+      const instant = Date.parse(utc);
+      if (!Number.isFinite(instant) || new Date(instant).toISOString().replace(".000Z", "Z") !== utc.replace(".000Z", "Z")) continue;
+      if (game.gameCode !== `${year}${month}${date}/${game.awayTeam.teamTricode}${game.homeTeam.teamTricode}`) continue;
+      const single = { ...day, games: [{ ...game, gameDateTimeUTC: utc }] };
+      if (!coverageFromOfficialSchedule({ leagueSchedule: { seasonYear: season, gameDates: [single] } })) continue;
+      const row = projectScheduleGame({ ...game, gameLeaders: undefined, pointsLeaders: undefined });
+      if (fromRaw && row.gameStatus === 2) liveScheduleObservations.set(row, observedAt);
+      games.push(row);
+    }
+    if (games.length) extra.push({ gameDate: day.gameDate, games });
+  }
+  if (!extra.length) return prior;
+  const dates = mergeObservedFinalSchedule(prior.dates, extra);
+  scheduleCache = { ...scheduleCache!, dates, revision, seasonYear: [prior.seasonYear, season.slice(0, 4)].sort()[1] };
+  return readScheduleCache();
 }
 
 // Start year of the season the cached feed covers, e.g. "2025". The feed
 // reports "2025-26"; normalized to the 4-digit start year so rollover
 // checks are simple string compares.
 export function getScheduleSeasonYear(): string | null {
-  return scheduleSeasonYear;
+  return scheduleCache?.seasonYear ?? null;
 }
 
 // Absolute origin for server-side self-fetches. No env pattern existed before
@@ -217,42 +335,34 @@ function internalBaseUrl(): string {
   return `http://localhost:${process.env.PORT || 3000}`;
 }
 
-// Feed accessor for /api/schedule-slim ONLY. Uses its own inflight promise —
-// getFullSchedule awaits this route over HTTP, so sharing scheduleInflight
-// would deadlock the route against its own caller on a single-process server.
-let rawFeedInflight: Promise<{ seasonYear: string; dates: ScheduleDate[]; coverage: CanonicalScheduleCoverage | null }> | null = null;
-
-export async function getCachedScheduleFeed(): Promise<{ seasonYear: string; dates: ScheduleDate[]; coverage: CanonicalScheduleCoverage | null }> {
-  const cached = scheduleCache;
-  if (cached) {
-    if (Date.now() - cached.ts > SCHEDULE_TTL && !scheduleRevalidating && Date.now() >= scheduleNextBackgroundAttempt) {
-      scheduleRevalidating = true;
-      scheduleNextBackgroundAttempt = Date.now() + SCHEDULE_TTL;
-      getRawScheduleDates()
-        .catch((err) => console.error("schedule revalidate error:", err))
-        .finally(() => { scheduleRevalidating = false; });
-    }
-    return { seasonYear: scheduleSeasonYear ?? "", dates: cached.data, coverage: cached.coverage };
-  }
-  if (!rawFeedInflight) {
-    rawFeedInflight = (async () => {
-      try {
-        return await getRawScheduleDates();
-      } catch (err) {
-        console.error("schedule fetch error:", err);
-        return archiveFallbackFeed();
-      } finally {
-        rawFeedInflight = null;
-      }
-    })();
-  }
+// Raw reads are shared by the slim route and the consumer's direct fallback.
+// They must not share the projection promise: it can be waiting on this route
+// in the very same worker. Keep the retry gate even when a download fails.
+let rawFeedInflight: Promise<ScheduleFeed> | null = null;
+let nextRawAttempt = 0;
+function refreshRawSchedule(): Promise<ScheduleFeed> {
+  if (rawFeedInflight) return rawFeedInflight;
+  const now = Date.now();
+  if (now < nextRawAttempt) return Promise.resolve(archiveFallbackFeed());
+  nextRawAttempt = now + SCHEDULE_TTL;
+  rawFeedInflight = getRawScheduleDates()
+    .catch((err) => {
+      console.error("schedule fetch error:", err);
+      return archiveFallbackFeed();
+    })
+    .finally(() => { rawFeedInflight = null; });
   return rawFeedInflight;
 }
 
-// Age of the in-memory schedule cache, in ms. Returns null if no cache yet.
-// Used to render "Updated X ago" badges on cache-backed pages.
+export async function getCachedScheduleFeed(): Promise<ScheduleFeed> {
+  if (scheduleCache && scheduleFreshSeconds(scheduleCache.observedAt)) return readScheduleCache();
+  return refreshRawSchedule();
+}
+
+// Age of the in-memory schedule cache, in ms. Labels say "cache loaded",
+// not that an archive or previously observed source is live.
 export function getScheduleAge(): number | null {
-  return scheduleCache ? Date.now() - scheduleCache.ts : null;
+  return scheduleCache ? Date.now() - scheduleCache.loadedAt : null;
 }
 
 // fetch wrapper with N retries and exponential backoff. Cold-start failures
@@ -310,7 +420,7 @@ async function fetchWithRetry(
 // intentional — an 11MB body exceeds the data-cache entry limit, so the old
 // revalidate hint never cached anything and only misled readers. Used ONLY
 // by /api/schedule-slim and as the fallback when that route fails.
-export async function getRawScheduleDates(): Promise<{ seasonYear: string; dates: ScheduleDate[]; coverage: CanonicalScheduleCoverage | null }> {
+export async function getRawScheduleDates(): Promise<ScheduleFeed> {
   const revision = ++scheduleRequestRevision;
   // One budget for connection, retries, backoff AND body download. This
   // matches the slim-route/scoreboard callers' existing 8s timeout. A caller's
@@ -329,33 +439,31 @@ export async function getRawScheduleDates(): Promise<{ seasonYear: string; dates
       throw new Error(`schedule fetch failed: HTTP ${res.status}`);
     }
     const data = await res.json();
+    controller.signal.throwIfAborted();
     const coverage = coverageFromOfficialSchedule(data);
-    // A failed/malformed response never turns an unavailable season into an empty one.
-    if (!validOfficialScheduleEnvelope(data) || (!coverage && scheduleCache)) return archiveFallbackFeed();
+    // A partial fill (e.g. equivalent UTC offsets) can supply known games,
+    // but only canonical season coverage proves empty days or freshness.
+    if (!coverage) {
+      return retainReadableSchedule(data?.leagueSchedule?.seasonYear, data?.leagueSchedule?.gameDates, revision, true);
+    }
     const rawDates: RawScheduleDate[] = data.leagueSchedule.gameDates;
-    const seasonYear = String(data.leagueSchedule?.seasonYear ?? "").slice(0, 4) || ARCHIVE_FEED.seasonYear;
-    const live = projectScheduleDates(rawDates);
-    if (live.length === 0) return archiveFallbackFeed();
-    const dates = mergeWithArchive(live, coverage?.season);
-    return commitSchedule(dates, seasonYear, coverage, revision);
+    const dates = mergeWithArchive(projectScheduleDates(rawDates), coverage.season);
+    return commitSchedule(dates, coverage.season.slice(0, 4), coverage, Date.now(), revision, true);
   } finally {
     clearTimeout(timeout);
   }
 }
 
 export async function getFullSchedule(): Promise<ScheduleDate[]> {
-  // Serve from cache immediately if available (even if stale)
+  // Serve last-good or archived dates without making visitors wait for a
+  // refresh. The observation time, not a stale fetch receipt, controls expiry.
   if (scheduleCache) {
-    if (Date.now() - scheduleCache.ts > SCHEDULE_TTL && !scheduleRevalidating && Date.now() >= scheduleNextBackgroundAttempt) {
-      scheduleRevalidating = true;
-      scheduleNextBackgroundAttempt = Date.now() + SCHEDULE_TTL;
-      fetchScheduleInBackground();
+    if (!scheduleFreshSeconds(scheduleCache.observedAt) && Date.now() >= Math.max(nextProjectionAttempt, nextRawAttempt)) {
+      void loadScheduleFromProjection();
     }
-    return scheduleCache.data;
+    return observedScheduleView(scheduleCache.dates);
   }
-  // Cold start: dedup concurrent callers behind a single fetch promise.
-  if (!scheduleInflight) scheduleInflight = fetchScheduleBlocking();
-  return scheduleInflight;
+  return observedScheduleView(await loadScheduleFromProjection());
 }
 
 // Current-season views must not aggregate the archive merged above. Evaluate
@@ -363,56 +471,61 @@ export async function getFullSchedule(): Promise<ScheduleDate[]> {
 export async function getCurrentSeasonSchedule(season = currentSeason()): Promise<ScheduleDate[]> {
   const dates = await getFullSchedule();
   const filtered = scheduleForSeason(dates, season);
-  scheduleCoverage.set(filtered, getScheduleCoverage(dates));
+  const source = scheduleCoverage.get(dates);
+  if (source) scheduleCoverage.set(filtered, source);
   return filtered;
 }
 
-// Consumer path: prefer the slim route — its <2MB response is eligible for
-// the shared Next data cache, so warm regions skip the 11MB download
-// entirely. Any failure (preview-deploy protection, build-time self-fetch,
-// route 503) falls back to the direct CDN fetch — never worse than before.
-async function fetchSlimRouteOnce(): Promise<ScheduleDate[] | null> {
+// Prefer the shared slim projection. Cached HTTP replies carry the original
+// NBA observation; stale data can backstop a cold worker but cannot renew it.
+type SlimScheduleRead = { dates: ScheduleDate[] } | { unclocked: ScheduleDate[]; season: string; revision: number };
+async function fetchSlimRouteOnce(): Promise<SlimScheduleRead | null> {
   const revision = ++scheduleRequestRevision;
   try {
-    // Next's Data Cache survives deploys. Bind both it and the CDN cache to
-    // the validated data baked into this build, rather than a fixed schema URL.
     const { schema, revision: projectionRevision } = scheduleProjection;
-    const res = await fetch(`${internalBaseUrl()}/api/schedule-slim?schema=${schema}&revision=${projectionRevision}`, { next: { revalidate: 7200 }, signal: AbortSignal.timeout(8000) });
-    if (!res.ok) return null;
+    const signal = AbortSignal.timeout(8000);
+    const res = await fetch(`${internalBaseUrl()}/api/schedule-slim?schema=${schema}&revision=${projectionRevision}`, { next: { revalidate: 7200 }, signal });
+    if (!res.ok && res.status !== 503) return null;
+    const stamp = res.headers?.get(SCHEDULE_OBSERVED_AT_HEADER) ?? null;
     const body = (await res.json()) as { schema?: number; revision?: string; seasonYear?: string; dates?: ScheduleDate[]; coverage?: unknown };
-    // The response may come from an older production deployment during a
-    // preview/build, or an intermediary cache. Never relabel it as current.
-    if (body.schema !== schema || body.revision !== projectionRevision) return null;
-    if (!Array.isArray(body.dates) || body.dates.length === 0) return null;
-    return commitSchedule(mergeObservedFinalSchedule(body.dates, OBSERVED_FINAL_DATES), body.seasonYear ?? "", normalizeScheduleCoverage(body.coverage), revision).dates;
+    if (signal.aborted || body.schema !== schema || body.revision !== projectionRevision || !Array.isArray(body.dates)) return null;
+    const coverage = normalizeScheduleCoverage(body.coverage);
+    if (!body.seasonYear || !/^20\d{2}$/.test(body.seasonYear) ||
+        (body.coverage != null && coverage?.season.slice(0, 4) !== body.seasonYear)) return null;
+    if (stamp === null) {
+      const season = coverage?.season ?? `${body.seasonYear}-${String((Number(body.seasonYear) + 1) % 100).padStart(2, "0")}`;
+      return { unclocked: body.dates, season, revision };
+    }
+    const observedAt = /^\d+$/.test(stamp) ? Number(stamp) : NaN;
+    if (!Number.isSafeInteger(observedAt) || observedAt <= 0 || observedAt > Date.now() || !coverage ||
+        !coverageFromOfficialSchedule({ leagueSchedule: { seasonYear: coverage.season, gameDates: body.dates } })) return null;
+    const fresh = scheduleFreshSeconds(observedAt) > 0;
+    // A non-success response cannot advance freshness, even if mislabelled.
+    if (!res.ok && fresh) return null;
+    const accepted = commitSchedule(mergeObservedFinalSchedule(body.dates, OBSERVED_FINAL_DATES), body.seasonYear, coverage, observedAt, revision);
+    return fresh && scheduleFreshSeconds(accepted.observedAt) ? { dates: accepted.dates } : null;
   } catch {
     return null;
   }
 }
-
-async function fetchScheduleBlocking(): Promise<ScheduleDate[]> {
-  try {
-    const viaRoute = await fetchSlimRouteOnce();
-    if (viaRoute) return viaRoute;
-    const { dates } = await getRawScheduleDates();
-    if (dates.length > 0) return dates;
-    console.error("schedule fetch returned no gameDates — keeping previous cache");
-    return archiveFallbackFeed().dates;
-  } catch (err) {
-    console.error("schedule fetch error:", err);
-    return archiveFallbackFeed().dates;
-  } finally {
-    scheduleInflight = null;
-  }
-}
-
-function fetchScheduleInBackground() {
-  (async () => {
-    const viaRoute = await fetchSlimRouteOnce();
-    if (!viaRoute) await getRawScheduleDates();
-  })()
-    .catch((err) => console.error("schedule revalidate error:", err))
-    .finally(() => { scheduleRevalidating = false; });
+function loadScheduleFromProjection(): Promise<ScheduleDate[]> {
+  if (scheduleInflight) return scheduleInflight;
+  nextProjectionAttempt = Date.now() + SCHEDULE_TTL;
+  scheduleInflight = (async () => {
+    const projected = await fetchSlimRouteOnce();
+    if (projected && "dates" in projected) {
+      // A valid projection might have only seconds left; use its original
+      // lifetime instead of waiting an extra two hours before checking again.
+      nextProjectionAttempt = 0;
+      return projected.dates;
+    }
+    const raw = await refreshRawSchedule();
+    if (scheduleFreshSeconds(raw.observedAt)) nextProjectionAttempt = 0;
+    return projected && "unclocked" in projected && raw.observedAt === null
+      ? retainReadableSchedule(projected.season, projected.unclocked, projected.revision, false).dates
+      : raw.dates;
+  })().finally(() => { scheduleInflight = null; });
+  return scheduleInflight;
 }
 
 // Get games for a specific date from the schedule

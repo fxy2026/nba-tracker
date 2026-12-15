@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const payload = { leagueSchedule: { seasonYear: "2026-27", gameDates: [
-  { gameDate: "10/21/2026 00:00:00", games: [] },
+  { gameDate: "10/21/2026 00:00:00", games: [{
+    gameId: "0022600003", gameDateTimeUTC: "2026-10-21T23:00:00Z", gameStatus: 1, gameStatusText: "Scheduled",
+    homeTeam: { teamId: 1610612765, teamTricode: "DET", score: 0 },
+    awayTeam: { teamId: 1610612763, teamTricode: "MEM", score: 0 },
+  }] },
 ] } };
 const good = () => Response.json(payload);
 
@@ -96,6 +100,18 @@ describe("raw schedule's end-to-end download deadline", () => {
     await expect(getRawScheduleDates()).rejects.toThrow();
     expect(fetch).toHaveBeenCalledOnce(); expect(vi.getTimerCount()).toBe(0);
   });
+  it("does not commit a noncooperative body that resolves after the deadline", async () => {
+    let complete!: (value: unknown) => void;
+    const body = new Promise(resolve => { complete = resolve; });
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: () => body })));
+    const { getRawScheduleDates, getScheduleAge } = await import("./api");
+    const request = getRawScheduleDates();
+    const rejected = expect(request).rejects.toMatchObject({ name: "TimeoutError" });
+    await vi.advanceTimersByTimeAsync(8000);
+    complete(payload);
+    await rejected;
+    expect(getScheduleAge()).toBeNull();
+  });
   it("preserves baked archive fallback when a cold schedule request times out", async () => {
     vi.stubGlobal("fetch", vi.fn((_: string, init: RequestInit) => stalled(init.signal!)));
     const { getCachedScheduleFeed } = await import("./api");
@@ -111,12 +127,13 @@ describe("raw schedule's end-to-end download deadline", () => {
     const { getCachedScheduleFeed } = await import("./api");
     const before = await getCachedScheduleFeed();
     vi.setSystemTime(Date.now() + 3 * 60 * 60 * 1000);
-    expect(await getCachedScheduleFeed()).toEqual(before);
+    const refresh = getCachedScheduleFeed();
     await vi.advanceTimersByTimeAsync(8000);
-    // The timed-out attempt never replaces the warm cache with the archive.
+    // The internal projection waits for one real refresh. Timeout retains
+    // the exact old observation without renewing it or retrying per reader.
+    expect(await refresh).toEqual(before);
     expect(await getCachedScheduleFeed()).toEqual(before);
-    // A new background attempt may start because the retained cache is stale.
-    await vi.advanceTimersByTimeAsync(8000);
+    expect(fetch).toHaveBeenCalledTimes(2);
     expect(vi.getTimerCount()).toBe(0);
   });
 });

@@ -43,7 +43,9 @@ describe('canonical source coverage is atomic with cached schedule data', () => 
   });
   it('carries exact coverage through a cold slim hit without fetching the official endpoint', async () => {
     const coverage = { source: 'nba-schedule', season: '2026-27' };
-    const fetcher = vi.fn().mockResolvedValue(Response.json({ ...projection, seasonYear: '2026', dates: archive.dates, coverage }));
+    const fetcher = vi.fn().mockResolvedValue(Response.json({
+      ...projection, seasonYear: '2026', dates: [...archive.dates, ...payload().leagueSchedule.gameDates], coverage,
+    }, { headers: { 'X-NBA-Schedule-Observed-At': String(Date.now()) } }));
     vi.stubGlobal('fetch', fetcher); const api = await import('./api');
     const dates = await api.getFullSchedule(); expect(api.getScheduleCoverage(dates)).toEqual(coverage);
     expect((await api.getCachedScheduleFeed()).coverage).toEqual(coverage); expect(fetcher).toHaveBeenCalledOnce();
@@ -85,13 +87,14 @@ it.each(['http', 'empty', 'empty-dates', 'malformed'])('throttles repeated warm 
     vi.setSystemTime(Date.now() + ttl + 1);
     const warm = await api.getCachedScheduleFeed();
     await vi.advanceTimersByTimeAsync(0);
-    expect(warm.dates).toBe(first.dates); expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(warm.dates).toBe(first.dates); expect(warm.observedAt).toBe(first.observedAt);
+    expect(warm.coverage).toEqual(first.coverage); expect(fetcher).toHaveBeenCalledTimes(2);
     for (let i = 0; i < 6; i++) {
       expect((await api.getCachedScheduleFeed()).dates).toBe(first.dates);
       expect(await api.getFullSchedule()).toBe(first.dates);
     }
     await vi.advanceTimersByTimeAsync(0); expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(api.getScheduleCoverage(first.dates)).toEqual(first.coverage);
+    expect(api.getScheduleCoverage(first.dates)).toBeNull();
     expect(api.getScheduleAge()).toBe(ttl + 1);
     await vi.advanceTimersByTimeAsync(ttl - 1);
     await api.getCachedScheduleFeed(); expect(fetcher).toHaveBeenCalledTimes(2);
@@ -100,7 +103,7 @@ it.each(['http', 'empty', 'empty-dates', 'malformed'])('throttles repeated warm 
     expect(fetcher).toHaveBeenCalledTimes(3);
     expect((await api.getCachedScheduleFeed()).dates).toBe(first.dates);
     expect(api.getScheduleAge()).toBe(2 * ttl + 1);
-    expect(api.getScheduleCoverage(first.dates)).toEqual(first.coverage);
+    expect(api.getScheduleCoverage(first.dates)).toBeNull();
     expect(vi.getTimerCount()).toBe(0);
   } finally { vi.useRealTimers(); }
 });
