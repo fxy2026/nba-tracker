@@ -17,7 +17,9 @@ vi.mock("@/lib/api", () => ({
   getFullSchedule: async () => source.schedule,
   getGamesByDate: async () => source.schedule.flatMap(day => day.games),
   getTodayScoreboard: async () => source.scoreboard,
+  getRecorded2025SeasonSchedule: () => [],
   getScheduleCoverage: () => source.coverage,
+  getScheduleLiveObservedAt: () => null, getScoreboardLiveObservedAt: () => null, getWithheldScheduleLiveGames: () => [], getWithheldScheduleFinals: () => [],
   getScoreboardSourceDate: () => source.scoreboardDate,
   formatDate: () => "2026-12-15",
 }));
@@ -211,7 +213,6 @@ describe("partially archived NBA days", () => {
     const original = source.schedule[0].games[0];
     for (const change of [
       { gameId: "0022699998" },
-      { gameStatus: 2 },
       { gameDateTimeUTC: "2026-12-15T00:31:00Z" },
       { awayTeam: { ...original.awayTeam, score: 99 } },
       { homeTeam: { ...original.homeTeam, teamId: TEAM_META.LAL.teamId } },
@@ -222,6 +223,18 @@ describe("partially archived NBA days", () => {
       expect(body.espnSupplemental).toBeUndefined();
       expect(source.espn).not.toHaveBeenCalled();
     }
+  });
+
+  it("does not present a purported live revision of a verified archive as a live row",async()=>{
+    archive();
+    const archived = source.schedule[0].games[0];
+    source.schedule[0].games[0] = {...archived,gameStatus:2,gameStatusText:"Q2",homeTeam:{...archived.homeTeam,score:40}};
+    const { body } = await request();
+    expect(body.data).toMatchObject([{gameId:id,gameStatus:3,awayTeam:{score:96},homeTeam:{score:91}}]);
+    expect(body.archivedFinalGameIds).toEqual([id]);
+    expect(body.liveObservations).toBeUndefined();
+    expect(body.retryLive).toBeUndefined();
+    expect(body.espn.games).toEqual([fallback]);
   });
 
   it("does not add a request to a legacy day or callers without a timezone", async () => {
@@ -250,6 +263,26 @@ describe("partially archived NBA days", () => {
     expect(source.espn).not.toHaveBeenCalled();
   });
 
+  it("does not send a premature revised result or its identity as a verified final", async () => {
+    archive();
+    const premature: ObservedFinalGame = { ...observed, game: { ...observed.game, nbaGameId:"0022699998",
+      away:{...observed.game.away,teamId:TEAM_META.LAL.teamId,tricode:"LAL"},
+      home:{...observed.game.home,teamId:TEAM_META.BOS.teamId,tricode:"BOS"},
+      gameDate:"2026-12-15",lookupDates:["2026-12-15"],
+      gameCode:"20261215/LALBOS",gameDateTimeUTC:"2026-12-15T11:30:00Z",
+    },source:{...observed.source,observedAt:"2026-12-15T11:55:00.000Z"}};
+    archive(premature);
+    const revised=source.schedule.flatMap(day=>day.games).find(game=>game.gameId===premature.game.nbaGameId)!;
+    revised.homeTeam={...revised.homeTeam,score:93};
+    espnRows([], "unavailable");
+    const { body, response } = await request();
+    expect(body.data.map((row: ScheduleGame)=>row.gameId)).toEqual([id]);
+    expect(body.archivedFinalGameIds).toEqual([id]);
+    expect(body.archivedFinalIdentities).toEqual([expect.objectContaining({nbaGameId:id})]);
+    expect(body.espn).toMatchObject({state:"unavailable"});
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+  });
+
   it("returns only shown, minimally described verified terminal identities when ESPN is unavailable", async () => {
     archive();
     // One pure archive segment starts the supplement. The later terminal
@@ -258,7 +291,7 @@ describe("partially archived NBA days", () => {
       away:{...observed.game.away,teamId:TEAM_META.LAL.teamId,tricode:"LAL"},
       home:{...observed.game.home,teamId:TEAM_META.BOS.teamId,tricode:"BOS"},
       gameDate:"2026-12-15",lookupDates:["2026-12-15"],
-      gameCode:"20261215/LALBOS",gameDateTimeUTC:"2026-12-15T11:30:00Z",
+      gameCode:"20261215/LALBOS",gameDateTimeUTC:"2026-12-15T10:30:00Z",
     },source:{...observed.source,observedAt:"2026-12-15T11:55:00.000Z"}};
     archive(separate);
     const revised=source.schedule.flatMap(day=>day.games).find(game=>game.gameId===separate.game.nbaGameId)!;
@@ -296,4 +329,24 @@ describe("partially archived NBA days", () => {
     expect(officialEmpty.espn).toBeUndefined();
     expect(source.espn).not.toHaveBeenCalled();
   });
+});
+
+it("distinguishes the old independently saved score from a process-confirmed correction on supplemental failure", async () => {
+  archive();
+  const saved = source.schedule[0].games[0];
+  const { rememberKnownScoreboardFinal, forgetKnownScoreboardFinal } = await import("./scoreboard-evidence");
+  const nbaTeam = (team: ScheduleGame["homeTeam"]) => ({ ...team, wins:0, losses:0, seed:0 });
+  const corrected: NbaGame = { ...saved, gameTimeUTC: saved.gameDateTimeUTC, gameEt: "2026-12-14T19:30:00",
+    homeTeam: nbaTeam({ ...saved.homeTeam, score:93 }), awayTeam: nbaTeam(saved.awayTeam) };
+  rememberKnownScoreboardFinal(corrected);
+  try {
+    espnRows([], "unavailable");
+    const {response,body}=await request();
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(body).toMatchObject({data:[{gameId:id,gameStatus:3,homeTeam:{score:91}}],
+      archivedFinalGameIds:[id],archivedFinalIdentities:[{nbaGameId:id}],espn:{state:"unavailable"},espnSupplemental:true});
+    expect(body).not.toHaveProperty("liveObservations");
+  } finally {
+    forgetKnownScoreboardFinal(id);
+  }
 });

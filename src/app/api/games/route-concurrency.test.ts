@@ -2,15 +2,18 @@ vi.mock("@/lib/espn-scoreboard-server", async original => ({ ...await original<t
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { NbaGame, ScheduleDate, ScheduleGame } from "@/lib/api";
+import { TEAM_META } from "@/lib/teams";
 vi.mock("server-only", () => ({}));
 const source = vi.hoisted(() => ({ schedule: vi.fn<() => Promise<ScheduleDate[]>>(), live: vi.fn<() => Promise<NbaGame[]>>(), sourceDate: "2026-10-04" }));
 vi.mock("@/lib/api", async original => ({
   ...await original<typeof import("@/lib/api")>(),
   getFullSchedule: source.schedule, getTodayScoreboard: source.live,
   getScoreboardSourceDate: () => source.sourceDate,
+  getScoreboardLiveObservedAt: () => observedAt,
 }));
 import { GET } from "./route";
-const team = (abbr: string, score: number) => ({ teamId: 1, teamTricode: abbr, teamName: abbr, teamCity: abbr, teamSlug: "", score, wins: 0, losses: 0, seed: 0 });
+const observedAt = Date.parse("2026-10-04T19:59:58Z");
+const team = (abbr: "BOS"|"LAL", score: number) => ({ teamId: TEAM_META[abbr].teamId, teamTricode: abbr, teamName: abbr, teamCity: abbr, teamSlug: "", score, wins: 0, losses: 0, seed: 0 });
 const game: ScheduleGame = { gameId: "0022600001", gameCode: "20261004/LALBOS", gameStatus: 1, gameStatusText: "Scheduled", gameDateTimeUTC: "2026-10-04T19:00:00Z", homeTeam: team("BOS", 0), awayTeam: team("LAL", 0) };
 const live: NbaGame = { ...game, gameEt: "2026-10-04T15:00:00", gameTimeUTC: game.gameDateTimeUTC, gameStatus: 2, gameStatusText: "Q2", homeTeam: { ...team("BOS", 44), periods: [{ period: 1, periodType: "REGULAR", score: 25 }] }, awayTeam: team("LAL", 39), gameLeaders: { homeLeaders: { personId: 1, name: "Test", teamTricode: "BOS", points: 15, rebounds: 3, assists: 2 } } };
 const dates: ScheduleDate[] = [{ gameDate: "10/04/2026 00:00:00", games: [game] }];
@@ -31,7 +34,8 @@ it("starts both applicable sources before either resolves and preserves the live
   resolveLive([live]); await Promise.resolve(); expect(settled).toBe(false);
   resolveSchedule(dates);
   const response = await pending, body = await response.json();
-  expect(response.status).toBe(200); expect(response.headers.get("Cache-Control")).toBe("public, s-maxage=30, stale-while-revalidate=120");
+  expect(response.status).toBe(200); expect(response.headers.get("Cache-Control")).toBe("public, s-maxage=28");
+  expect(body.liveObservations).toEqual({[game.gameId]:{source:"scoreboard",observedAt}});
   expect(body.data).toHaveLength(1);
   expect(body.data[0]).toMatchObject({ ...game, gameStatus: 2, gameStatusText: "Q2", homeTeam: live.homeTeam, awayTeam: live.awayTeam, gameLeaders: live.gameLeaders });
 });

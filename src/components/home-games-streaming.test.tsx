@@ -4,7 +4,7 @@ import { PassThrough } from "node:stream";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { NbaGame } from "@/lib/api";
 const provider = vi.hoisted(() => ({ scoreboard: vi.fn<() => Promise<NbaGame[]>>(), sourceDate: vi.fn<(games: NbaGame[]) => string | null>() }));
-vi.mock("@/lib/api", () => ({ formatDate: () => "2026-10-04", getTodayScoreboard: provider.scoreboard, getScoreboardSourceDate: provider.sourceDate }));
+vi.mock("@/lib/api", () => ({ formatDate: () => "2026-10-04", getTodayScoreboard: provider.scoreboard, getScoreboardSourceDate: provider.sourceDate, getScoreboardLiveObservedAt: () => null }));
 vi.mock("@/lib/locale", () => ({ getLocale: async () => "en" }));
 vi.mock("@/components/HomePlayerSearch", () => ({ default: () => <div>Player search shell</div> }));
 vi.mock("@/components/HomeClient", () => ({ default: ({ initialGames }: { initialGames?: unknown }) => <div data-testid="streamed-games">{JSON.stringify(initialGames)}</div> }));
@@ -63,8 +63,13 @@ it.each(["2026-10-03", "2026-10-05", null])("preserves client recovery for nonem
   expect(tree.props.initialGames).toBeUndefined();
   expect(tree.props.initialDate).toBe("2026-10-04");
 });
-it("seeds same-source-date finals without adding a client loading gap", async () => {
-  provider.scoreboard.mockResolvedValue([{ ...live, gameStatus: 3, gameStatusText: "Final" }]);
+it("seeds same-source-date finals without adding a client loading gap", async ({ onTestFinished }) => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-10-04T22:00:00Z"));
+  onTestFinished(() => { clock.mockRestore(); });
+  provider.scoreboard.mockResolvedValue([{
+    ...live, gameStatus: 3, gameStatusText: "Final",
+    homeTeam: { ...live.homeTeam, teamId: 1610612738 }, awayTeam: { ...live.awayTeam, teamId: 1610612747 },
+  }]);
   const tree = await HomeGames({ initialDate: "2026-10-04", initialIsToday: true });
   expect(tree.props.initialGames).toEqual([expect.objectContaining({ gameId: live.gameId, gameStatus: 3 })]);
 });

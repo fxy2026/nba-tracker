@@ -2,7 +2,7 @@ import { NextRequest } from 'next/server';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 vi.mock('server-only', () => ({}));
 const state = vi.hoisted(() => ({ schedule: [] as unknown[], live: [] as unknown[], sourceDate: null as string | null, coverage: null as unknown, espn: vi.fn() }));
-vi.mock('@/lib/api', () => ({ getFullSchedule: async () => state.schedule, getGamesByDate: async () => [], getTodayScoreboard: async () => state.live, getScoreboardSourceDate: () => state.sourceDate, getScheduleCoverage: () => state.coverage, formatDate: () => '2026-10-05' }));
+vi.mock('@/lib/api', () => ({ getFullSchedule: async () => state.schedule, getGamesByDate: async () => [], getTodayScoreboard: async () => state.live, getScoreboardSourceDate: () => state.sourceDate, getScheduleLiveObservedAt: () => null, getScoreboardLiveObservedAt: () => null, getWithheldScheduleLiveGames: () => [], getWithheldScheduleFinals: () => [], getScheduleCoverage: () => state.coverage, formatDate: () => '2026-10-05' }));
 vi.mock('@/lib/espn-scoreboard-server', async original => ({ ...await original<typeof import('@/lib/espn-scoreboard-server')>(), getEspnDailyScoreboard: state.espn }));
 import { GET } from './route';
 const request = (date = '2026-10-05', tz = 'Asia/Shanghai') => new NextRequest(`https://example.test/api/games?date=${date}&tz=${tz}`);

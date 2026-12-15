@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NbaGame, ScheduleDate, ScheduleGame } from "@/lib/nba-contracts";
+import { TEAM_META } from "@/lib/teams";
 
 vi.mock("server-only", () => ({}));
 const source = vi.hoisted(() => ({
@@ -8,6 +9,7 @@ const source = vi.hoisted(() => ({
   dated: vi.fn<() => Promise<ScheduleGame[]>>(),
   live: vi.fn<() => Promise<NbaGame[]>>(),
   sourceDate: "2026-03-01" as string | null,
+  scheduleObservedAt: null as number | null, scoreboardObservedAt: null as number | null,
   espn: vi.fn(),
 }));
 vi.mock("@/lib/api", async original => ({
@@ -15,13 +17,15 @@ vi.mock("@/lib/api", async original => ({
   getFullSchedule: source.schedule, getGamesByDate: source.dated,
   getTodayScoreboard: source.live, getScoreboardSourceDate: () => source.sourceDate,
   getScheduleCoverage: () => null,
+  getScheduleLiveObservedAt: () => source.scheduleObservedAt,
+  getScoreboardLiveObservedAt: () => source.scoreboardObservedAt,
 }));
 vi.mock("@/lib/espn-scoreboard-server", async original => ({
   ...await original<typeof import("@/lib/espn-scoreboard-server")>(), getEspnDailyScoreboard: source.espn,
 }));
 import { GET } from "./route";
 
-const team = (abbr: string, score: number) => ({ teamId: 1, teamTricode: abbr, teamName: abbr, teamCity: abbr, teamSlug: "", score, wins: 0, losses: 0, seed: 0 });
+const team = (abbr: "LAL" | "SAC", score: number) => ({ teamId: TEAM_META[abbr].teamId, teamTricode: abbr, teamName: abbr, teamCity: abbr, teamSlug: "", score, wins: 0, losses: 0, seed: 0 });
 const late: ScheduleGame = {
   gameId: "0022500888", gameCode: "20260301/SACLAL", gameStatus: 2, gameStatusText: "Q4",
   gameDateTimeUTC: "2026-03-02T02:30:00Z", homeTeam: team("LAL", 90), awayTeam: team("SAC", 88),
@@ -35,7 +39,8 @@ const live = (game: ScheduleGame = late, status = 2): NbaGame => ({
 });
 const request = (date = "2026-03-01", tz: string | undefined = "America/New_York") =>
   new NextRequest(`https://example.test/api/games?date=${date}${tz ? `&tz=${encodeURIComponent(tz)}` : ""}`);
-const shortCache = "public, s-maxage=30, stale-while-revalidate=120";
+const observedAt = Date.parse("2026-03-02T05:09:59Z");
+const shortCache = "public, s-maxage=29";
 const historicCache = "public, s-maxage=3600, stale-while-revalidate=86400";
 
 beforeEach(() => {
@@ -43,6 +48,7 @@ beforeEach(() => {
   source.schedule.mockReset().mockResolvedValue([{ gameDate: "03/01/2026 00:00:00", games: [late] }]);
   source.dated.mockReset().mockResolvedValue([late]); source.live.mockReset().mockResolvedValue([live()]);
   source.sourceDate = "2026-03-01"; source.espn.mockReset().mockResolvedValue(undefined);
+  source.scheduleObservedAt = observedAt - 1000; source.scoreboardObservedAt = observedAt;
   // Every provider is mocked; an accidental external request fails the test.
   vi.stubGlobal("fetch", vi.fn(() => { throw new Error("Unexpected external fetch"); }));
 });
@@ -52,7 +58,9 @@ describe("canonical games continuing after midnight", () => {
   it.each(["America/New_York", "US/Eastern", ""])("overlays yesterday's live rows and keeps the short cache (tz=%s)", async tz => {
     const response = await GET(request("2026-03-01", tz));
     expect(source.live).toHaveBeenCalledTimes(1);
-    expect((await response.json()).data).toEqual([expect.objectContaining({
+    const body = await response.json();
+    expect(body.liveObservations).toEqual({ [late.gameId]: { source: "scoreboard", observedAt } });
+    expect(body.data).toEqual([expect.objectContaining({
       gameId: late.gameId, gameStatus: 2, gameStatusText: "Q4 0:22", gameDateTimeUTC: late.gameDateTimeUTC,
       homeTeam: live().homeTeam, gameLeaders: live().gameLeaders,
     })]);
@@ -70,8 +78,10 @@ describe("canonical games continuing after midnight", () => {
   it("keeps a recent live row refreshable if the overlay fails", async () => {
     source.live.mockRejectedValue(new Error("Scoreboard offline"));
     const response = await GET(request());
-    expect((await response.json()).data).toEqual([late]);
-    expect(response.headers.get("Cache-Control")).toBe(shortCache);
+    const body = await response.json();
+    expect(body.data).toEqual([late]);
+    expect(body.liveObservations).toEqual({[late.gameId]:{source:"schedule",observedAt:observedAt-1000}});
+    expect(response.headers.get("Cache-Control")).toBe("public, s-maxage=28");
   });
 
   it("keeps current local-day overlay behavior for Shanghai after ET midnight", async () => {
@@ -96,15 +106,19 @@ describe("canonical games continuing after midnight", () => {
     source.schedule.mockResolvedValue([{ gameDate: "03/01/2026", games }]); source.dated.mockResolvedValue(games);
     const response = await GET(request());
     expect(source.live).not.toHaveBeenCalled();
-    expect(response.headers.get("Cache-Control")).toBe(historicCache);
+    expect(await response.json()).toMatchObject({data:games});
+    expect(response.headers.get("Cache-Control")).toBe(games.length ? historicCache : "no-store");
   });
 
   it("does not extend freshness indefinitely for old live-looking schedule rows", async () => {
     vi.setSystemTime(new Date("2026-03-03T05:10:00Z"));
     const response = await GET(request());
-    expect((await response.json()).data).toEqual([late]);
+    const body = await response.json();
+    expect(body.data).toEqual([]);
+    expect(body).not.toHaveProperty("retryLive");
+    expect(body).not.toHaveProperty("liveObservations");
     expect(source.live).not.toHaveBeenCalled();
-    expect(response.headers.get("Cache-Control")).toBe(historicCache);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
   });
 
   it("does not use another selected day's live schedule row to start an overlay", async () => {
