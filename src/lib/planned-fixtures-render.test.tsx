@@ -9,7 +9,7 @@ vi.mock('react', async original => ({ ...await original<typeof import('react')>(
   return [runtime.values[index], (value: unknown) => { runtime.writes++; runtime.values[index] = typeof value === 'function' ? value(runtime.values[index]) : value; }];
 }, useEffect: (run: () => void | (() => void), deps: unknown[]) => runtime.effects.push({ run, deps }) }));
 vi.mock('@/components/LocaleProvider', () => ({ useLocale: () => ({ locale: runtime.locale, t: getTranslations(runtime.locale as 'en' | 'zh') }) }));
-vi.mock('@/lib/timezone', () => ({ localTz: () => 'Asia/Shanghai' }));
+vi.mock('@/lib/timezone', async original => ({ ...await original<typeof import('@/lib/timezone')>(), localTz: () => 'Asia/Shanghai' }));
 import Panel, { PlannedFixtureSection } from '@/components/PlannedFixtures';
 import { getPlannedFixtureView } from './planned-fixtures-server';
 const result = (team = 'LAL') => getPlannedFixtureView({ mode: 'upcoming', team, from: '2026-10-03', limit: 8, timeZone: 'Asia/Shanghai' }, [], null);
@@ -17,7 +17,7 @@ function render(team = 'LAL') { runtime.cursor = 0; runtime.effects = []; const 
 function elements(node: ReactNode): Record<string, unknown>[] { if (Array.isArray(node)) return node.flatMap(elements); if (!isValidElement<Record<string, unknown>>(node)) return []; return [node.props, ...elements(node.props.children as ReactNode)]; }
 const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 const effect = () => runtime.effects.find(e => e.deps.length === 5)!.run();
-beforeEach(() => { runtime.values = []; runtime.writes = 0; runtime.locale = 'en'; vi.useFakeTimers(); vi.setSystemTime(new Date('2026-10-03T12:00:00Z')); vi.stubGlobal('fetch', vi.fn()); });
+beforeEach(() => { runtime.values = []; runtime.writes = 0; runtime.locale = 'en'; vi.useFakeTimers(); vi.setSystemTime(new Date('2026-10-03T12:00:00Z')); vi.stubGlobal('fetch', vi.fn()); vi.stubGlobal('window', new EventTarget()); vi.stubGlobal('document', new EventTarget()); });
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 it.each(['en', 'zh'])('renders source-scoped, score-free mobile planned fixtures in %s', locale => {
   runtime.locale = locale;

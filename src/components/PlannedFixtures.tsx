@@ -6,7 +6,7 @@ import { CalendarClock, ArrowRight } from 'lucide-react';
 import { useLocale } from './LocaleProvider';
 import TeamLogo from './TeamLogo';
 import { TEAM_META } from '@/lib/teams';
-import { localTz } from '@/lib/timezone';
+import { observeLocalDay, type LocalDay } from '@/lib/local-day-clock';
 import { homeDateUrl } from '@/lib/date-navigation';
 import { fixtureDateInZone, normalizePlannedFixtureView, PLANNED_SOURCE_URL, type PlannedFixtureQuery, type PlannedFixtureView } from '@/lib/planned-fixtures';
 
@@ -58,13 +58,15 @@ export function PlannedFixtureSection({ view, compact = false }: { view: Planned
  * Keyed state + cancellation prevent old team/date responses flashing on navigation. */
 export default function PlannedFixturesPanel({ team, compact = false, fallback = null }: { team?: string; compact?: boolean; fallback?: ReactNode }) {
   const { locale } = useLocale();
-  const [zone, setZone] = useState<string | null>(null);
+  const [day, setDay] = useState<LocalDay | null>(null);
   const [response, setResponse] = useState<{ key: string; view: PlannedFixtureView | null; error: boolean; loading: boolean }>({ key: '', view: null, error: false, loading: true });
   const [retry, setRetry] = useState(0);
-  useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- browser timezone is unavailable during server rendering
-    setZone(localTz());
-  }, []);
+  useEffect(() => observeLocalDay(undefined, next => {
+    setDay(previous => previous?.date === next.date && previous.timeZone === next.timeZone ? previous : next);
+  }), []);
+  const zone = day?.timeZone;
+  // A render can also arrive just before the local-day observer ticks.
+  // Compute its date in the same observed zone that the request sends.
   const from = zone ? fixtureDateInZone(new Date().toISOString(), zone) : '';
   // A new attempt must hide the previous error while its request is pending.
   const key = `${team ?? ''}:${zone ?? ''}:${from}:${retry}`;
