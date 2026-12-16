@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { EspnScoreboardView } from "@/lib/espn-scoreboard";
 import type { NbaPublicFinal } from "@/lib/nba-public-finals";
-import { takeOfficialCardReturn, trackOfficialCardReturn } from "./official-card-return";
+import { claimLateOfficialCardReturn, offerLateOfficialCardReturn, takeOfficialCardReturn, trackOfficialCardReturn } from "./official-card-return";
 
 const origin = "https://example.test/?date=2026-12-14&tz=America%2FNew_York";
 const player = "https://example.test/player/201939";
@@ -27,7 +27,12 @@ function scoreboard(): EspnScoreboardView {
 type Entry = typeof base;
 let nav: { currentEntry: Entry; addEventListener: (type: string, fn: (event: unknown) => void) => void; removeEventListener: () => void };
 let onEntryChange: ((event: unknown) => void) | undefined;
-let onInput: ((event: unknown) => void) | undefined;
+type Input = { isTrusted: boolean; type?: string; key?: string };
+const inputListeners = new Map<string, Set<(event: Input) => void>>();
+function onInput(event: Input) {
+  for (const listener of inputListeners.get(event.type ?? "pointerdown") ?? []) listener(event);
+}
+const types = ["pointerdown", "keydown", "wheel", "touchstart", "focusin"] as const;
 let onNavigate: ((event: unknown) => void) | undefined;
 function go(next: Entry, navigationType: string, isTrusted = true) {
   const from = nav.currentEntry;
@@ -36,7 +41,8 @@ function go(next: Entry, navigationType: string, isTrusted = true) {
 }
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
-  onEntryChange = onInput = onNavigate = undefined;
+  onEntryChange = onNavigate = undefined;
+  inputListeners.clear();
   nav = {
     currentEntry: base,
     addEventListener: (type, fn) => { if (type === "currententrychange") onEntryChange = fn; if (type === "navigate") onNavigate = fn; },
@@ -45,8 +51,11 @@ beforeEach(() => {
   vi.stubGlobal("location", new URL(origin));
   vi.stubGlobal("window", { navigation: nav, location, setTimeout, clearTimeout, addEventListener: vi.fn(), removeEventListener: vi.fn() });
   vi.stubGlobal("document", {
-    addEventListener: (_: string, fn: (event: unknown) => void) => { onInput = fn; },
-    removeEventListener: () => { onInput = undefined; },
+    addEventListener: (type: string, fn: (event: Input) => void) => {
+      if (!inputListeners.has(type)) inputListeners.set(type, new Set());
+      inputListeners.get(type)!.add(fn);
+    },
+    removeEventListener: (type: string, fn: (event: Input) => void) => { inputListeners.get(type)?.delete(fn); },
   });
 });
 afterEach(() => {
@@ -99,7 +108,7 @@ it.each(["wrong-destination", "wrong-entry", "second-route", "untrusted", "refre
     if (kind === "wrong-entry") go({ ...base, key: "another-entry" }, "traverse");
     else if (kind === "untrusted") go(base, "traverse", false);
     else back();
-    if (kind === "user-input") onInput?.({ isTrusted: true });
+    if (kind === "user-input") onInput({ isTrusted: true });
     if (kind === "timeout") vi.advanceTimersByTime(15001);
     expect(takeOfficialCardReturn(scoreboard(), inRange)).toBeNull();
   },
@@ -145,7 +154,7 @@ it.each(["before-push", "before-restore"] as const)("checks elapsed time %s if a
 it("does not confuse a canceled pending push and a later independent visit", () => {
   const view = scoreboard();
   trackOfficialCardReturn(view, view.games[0], official, player);
-  onInput?.({ isTrusted: true, type: "keydown", key: "Escape" });
+  onInput({ isTrusted: true, type: "keydown", key: "Escape" });
   go(visit, "push");
   back();
   expect(takeOfficialCardReturn(view, inRange)).toBeNull();
@@ -213,7 +222,7 @@ it("discards a pending activation on user input even late in the slow interval",
   const view = scoreboard();
   trackOfficialCardReturn(view, view.games[0], official, player);
   vi.advanceTimersByTime(25000);
-  onInput?.({ isTrusted: true, type: "pointerdown" });
+  onInput({ isTrusted: true, type: "pointerdown" });
   go(visit, "push");
   back();
   expect(takeOfficialCardReturn(view, inRange)).toBeNull();
@@ -270,7 +279,7 @@ it.each(["expired", "canceled", "duplicate", "swapped", "rescheduled", "differen
     back();
     const current = scoreboard(), recheck = vi.fn(), card = current.games[0];
     if (kind === "expired") vi.advanceTimersByTime(15000);
-    if (kind === "canceled") onInput?.({ isTrusted: true });
+    if (kind === "canceled") onInput({ isTrusted: true });
     if (kind === "duplicate") current.games.push({ ...card, key: "espn:2", eventId: "2", status: "live" });
     if (kind === "swapped") [card.away, card.home] = [card.home, card.away];
     if (kind === "rescheduled") card.tipoffUTC = "2026-12-15T01:31:00Z";
@@ -288,4 +297,99 @@ it("preserves the consumed return value even if the optional handoff fails", () 
   expect(takeOfficialCardReturn(scoreboard(), inRange, recheck)).toBe("espn:1");
   expect(takeOfficialCardReturn(scoreboard(), inRange, recheck)).toBeNull();
   expect(recheck).toHaveBeenCalledTimes(1);
+});
+
+it.each([15000, 17200, 44999])("offers but never automatically restores a verified return at %sms", when => {
+  arm(); back(); vi.advanceTimersByTime(when);
+  const view = scoreboard(), recheck = vi.fn();
+  expect(takeOfficialCardReturn(view, inRange, recheck)).toBeNull();
+  expect(recheck).not.toHaveBeenCalled();
+  const offer = offerLateOfficialCardReturn(view, inRange);
+  expect(offer).toMatchObject({ key: "espn:1", away: "GSW", home: "MEM" });
+  expect(offerLateOfficialCardReturn(view, inRange)).toBe(offer);
+  expect(claimLateOfficialCardReturn(offer!, view, inRange)).toBe("espn:1");
+  expect(claimLateOfficialCardReturn(offer!, view, inRange)).toBeNull();
+  expect(offerLateOfficialCardReturn(view, inRange)).toBeNull();
+});
+
+it.each([14999, 45000, 45001])("does not expose a late button at an ineligible %sms", when => {
+  arm(); back(); vi.advanceTimersByTime(when);
+  expect(offerLateOfficialCardReturn(scoreboard(), inRange)).toBeNull();
+});
+
+it("checks the late boundary even with a suspended timer", () => {
+  arm(); back();
+  const delayed = vi.spyOn(performance, "now").mockReturnValue(45000);
+  try { expect(offerLateOfficialCardReturn(scoreboard(), inRange)).toBeNull(); }
+  finally { delayed.mockRestore(); }
+  expect(offerLateOfficialCardReturn(scoreboard(), inRange)).toBeNull();
+});
+
+it.each(["pointerdown", "keydown", "wheel", "touchstart", "focusin", "forward", "refresh", "date"] as const)(
+  "does not offer the late return after intervening %s", input => {
+    arm(); back(); vi.advanceTimersByTime(16900);
+    if (input === "forward") go(visit, "traverse");
+    else if (input === "refresh") go(base, "reload");
+    else if (input === "date") go({ ...base, url: origin.replace("2026-12-14", "2026-12-15") }, "replace");
+    else onInput({ isTrusted: true, type: input });
+    expect(offerLateOfficialCardReturn(scoreboard(), inRange)).toBeNull();
+  },
+);
+
+it.each(["score", "duplicate", "duplicate-key", "reschedule", "swapped", "season", "source", "zone", "date", "cutoff"] as const)(
+  "refuses a %s change after the offer and never reopens it", kind => {
+    arm(); back(); vi.advanceTimersByTime(17200);
+    const offer = offerLateOfficialCardReturn(scoreboard(), inRange)!;
+    expect(offer).not.toBeNull();
+    const next = scoreboard(), game = next.games[0];
+    if (kind === "score") game.home.score = 136;
+    if (kind === "duplicate") next.games.push({ ...game, key: "espn:2", eventId: "2", status: "live" });
+    if (kind === "duplicate-key") next.games.push({ ...game, seasonYear: 2026 });
+    if (kind === "reschedule") game.tipoffUTC = "2026-12-15T01:31:00Z";
+    if (kind === "swapped") [game.away, game.home] = [game.home, game.away];
+    if (kind === "season") game.seasonYear = 2026;
+    if (kind === "source") game.sourceUrl = null;
+    if (kind === "zone") next.timeZone = "Asia/Singapore";
+    if (kind === "date") next.date = "2026-12-15";
+    expect(claimLateOfficialCardReturn(offer, next, () => kind !== "cutoff")).toBeNull();
+    expect(offerLateOfficialCardReturn(scoreboard(), inRange)).toBeNull();
+  },
+);
+
+it("keeps a verified offer keyboard-reachable without reopening the optional recheck", () => {
+  arm(); back(); vi.advanceTimersByTime(17200);
+  const view = scoreboard(), offer = offerLateOfficialCardReturn(view, inRange)!;
+  expect(offer).not.toBeNull();
+  onInput({ type: "keydown", isTrusted: true, key: "Tab" });
+  vi.advanceTimersByTime(30000);
+  expect(claimLateOfficialCardReturn(offer, view, inRange)).toBe("espn:1");
+});
+
+it("invalidates an accepted but unused offer on leaving the original history item", () => {
+  arm(); back(); vi.advanceTimersByTime(17200);
+  const view = scoreboard(), offer = offerLateOfficialCardReturn(view, inRange)!;
+  expect(offer).not.toBeNull();
+  go(visit, "traverse"); back();
+  expect(claimLateOfficialCardReturn(offer, view, inRange)).toBeNull();
+});
+
+it.each(types)("registers trusted %s locally while awaiting and detaches every waiter on cancel", type => {
+  arm(); back(); vi.advanceTimersByTime(17200);
+  for (const listenerType of types) expect(inputListeners.get(listenerType)?.size).toBe(1);
+  onInput({ type, isTrusted: false });
+  expect(inputListeners.get(type)?.size).toBe(1);
+  onInput({ type, isTrusted: true });
+  for (const listenerType of types) expect(inputListeners.get(listenerType)?.size).toBe(0);
+  expect(offerLateOfficialCardReturn(scoreboard(), inRange)).toBeNull();
+});
+
+it("displays verified codes, not provider display names, and never accepts a contradictory code", () => {
+  arm(); back(); vi.advanceTimersByTime(17200);
+  const slate = scoreboard();
+  slate.games[0].away.name = "Unverified team name ".repeat(50);
+  const offer = offerLateOfficialCardReturn(slate, inRange);
+  expect(offer).toEqual({ key: "espn:1", away: "GSW", home: "MEM" });
+  slate.games[0].away.tricode = "BOS";
+  expect(claimLateOfficialCardReturn(offer!, slate, inRange)).toBeNull();
+  expect(offerLateOfficialCardReturn(scoreboard(), inRange)).toBeNull();
 });

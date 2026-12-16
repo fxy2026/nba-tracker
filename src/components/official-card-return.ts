@@ -19,7 +19,13 @@ type Card = {
 const PLAYER_PUSH_MS = 45_000;
 const PLAYER_STAY_MS = 120_000;
 const RETURN_READY_MS = 15_000;
-let ready: { card: Card; expires: number; cancel: () => void } | null = null;
+const LATE_READY_MS = 45_000;
+export type LateOfficialCardReturn = { key: string; away: string; home: string };
+type Return = {
+  card: Card; expires: number; autoUntil: number; cancel: () => void;
+  matched: LateOfficialCardReturn | null; finishWait: () => void;
+};
+let ready: Return | null = null;
 let dispose: (() => void) | undefined;
 const listeners = new Set<() => void>();
 export function subscribeToOfficialCardReturn(listener: () => void) {
@@ -80,7 +86,7 @@ export function trackOfficialCardReturn(
   let expected = target.href, visited: string | null = null;
   let pendingSignal: AbortSignal | undefined;
   const userInputs = ["pointerdown", "keydown", "wheel", "touchstart"] as const;
-  let timeout = 0, expires = 0;
+  let timeout = 0, clearFastIdentity = 0, expires = 0;
   function setLifetime(ms: number) {
     window.clearTimeout(timeout);
     expires = performance.now() + ms;
@@ -95,13 +101,16 @@ export function trackOfficialCardReturn(
   function cancel() {
     if (dispose !== cancel) return;
     window.clearTimeout(timeout);
+    window.clearTimeout(clearFastIdentity);
     window.removeEventListener("pagehide", cancel);
     nav?.removeEventListener("currententrychange", change);
     unwatchNavigation();
     unwatchInput();
     document.removeEventListener("focusin", abandon, true);
+    const hadOffer = Boolean(ready?.matched);
     ready = null;
     dispose = undefined;
+    if (hadOffer) listeners.forEach(listener => listener());
   }
   function abandon(event: Event) { if (event.isTrusted) cancel(); }
   function unwatchNavigation() {
@@ -141,10 +150,20 @@ export function trackOfficialCardReturn(
     }
     if (!ready && visited && navigationType === "traverse" && from.key === visited &&
         next.key === originKey && next.url === originUrl && next.index === originIndex) {
-      setLifetime(RETURN_READY_MS);
+      setLifetime(LATE_READY_MS);
+      clearFastIdentity = window.setTimeout(() => { card.recheck = null; }, RETURN_READY_MS);
       watchInput();
       document.addEventListener("focusin", abandon, { capture: true, passive: true });
-      ready = { card, expires, cancel };
+      ready = {
+        card, expires, autoUntil: expires - LATE_READY_MS + RETURN_READY_MS, cancel, matched: null,
+        finishWait() {
+          window.clearTimeout(timeout);
+          window.clearTimeout(clearFastIdentity);
+          expires = Infinity; // A verified offer belongs only to the active history entry.
+          unwatchInput();
+          document.removeEventListener("focusin", abandon, true);
+        },
+      };
       listeners.forEach(listener => listener());
       return;
     }
@@ -158,25 +177,79 @@ export function trackOfficialCardReturn(
   setLifetime(PLAYER_PUSH_MS);
 }
 
-/** Consume at most once. All current rows, including non-final duplicates,
- * participate in the same identity check as the original official lookup. */
-export function takeOfficialCardReturn(
-  view: EspnScoreboardView, canReadDate: (date: string) => boolean, onRecheck?: (game: NbaPublicFinal) => void,
-) {
-  if (!ready || view.state !== "ready") return null;
-  const { card, expires, cancel } = ready;
-  if (performance.now() >= expires) { cancel(); return null; }
-  if (view.date !== card.day || view.timeZone !== card.zone) return null;
-  cancel();
-  if (view.source !== "espn" || !canReadDate(card.dateET) || Date.parse(card.tipoff) > Date.parse(view.retrievedAtUTC)) return null;
+function matchingCard(view: EspnScoreboardView, card: Card, canReadDate: (date: string) => boolean) {
+  if (view.state !== "ready" || view.date !== card.day || view.timeZone !== card.zone ||
+      view.source !== "espn" || !canReadDate(card.dateET) || Date.parse(card.tipoff) > Date.parse(view.retrievedAtUTC)) return null;
   const match = matchedEspnFinals(view.games, [{
     phase: "regular", season: card.season, gameDateTimeUTC: card.tipoff, awayTeamId: card.away, homeTeamId: card.home,
   }]);
   const [game] = match.keys();
   if (game?.key !== card.key || game.sourceUrl !== card.sourceUrl || game.source !== "espn" || game.status !== "final" ||
       game.away.score !== card.awayScore || game.home.score !== card.homeScore) return null;
+  return game;
+}
+
+/** Consume the fast path at most once. Late matches can never focus or pass
+ * official box-score identity to the optional recheck action. */
+export function takeOfficialCardReturn(
+  view: EspnScoreboardView, canReadDate: (date: string) => boolean, onRecheck?: (game: NbaPublicFinal) => void,
+) {
+  if (!ready) return null;
+  const { card, expires, autoUntil, cancel } = ready;
+  const now = performance.now();
+  if (!ready.matched && now >= expires) { cancel(); return null; }
+  if (now >= autoUntil) { card.recheck = null; return null; }
+  if (view.state !== "ready" || view.date !== card.day || view.timeZone !== card.zone) return null;
+  cancel();
+  const game = matchingCard(view, card, canReadDate);
+  if (!game) return null;
   if (card.recheck && onRecheck) {
     try { onRecheck(card.recheck); } catch { /* Optional handoff cannot prevent the original focus restore. */ }
   }
   return game.key;
+}
+
+function matchingLateCard(view: EspnScoreboardView, card: Card, canReadDate: (date: string) => boolean) {
+  const game = matchingCard(view, card, canReadDate);
+  if (!game || !Number.isFinite(Date.parse(view.retrievedAtUTC)) ||
+      createZonedCalendarDate(card.zone)(game.tipoffUTC) !== card.day ||
+      view.games.filter(row => row.key === card.key).length !== 1) return null;
+  const away = game.away.tricode, home = game.home.tricode;
+  if (!away || !home || !Object.hasOwn(TEAM_META, away) || !Object.hasOwn(TEAM_META, home) ||
+      TEAM_META[away].teamId !== card.away || TEAM_META[home].teamId !== card.home) return null;
+  return { key: game.key, away, home };
+}
+
+export function offerLateOfficialCardReturn(view: EspnScoreboardView, canReadDate: (date: string) => boolean) {
+  const active = ready;
+  if (!active) return null;
+  const now = performance.now();
+  if (now < active.autoUntil) return null;
+  active.card.recheck = null;
+  if (!active.matched && now >= active.expires) { active.cancel(); return null; }
+  if (!active.matched && view.state !== "ready") return null;
+  const game = matchingLateCard(view, active.card, canReadDate);
+  if (!game) { active.cancel(); return null; }
+  if (!active.matched) {
+    active.matched = game;
+    active.finishWait();
+  }
+  return active.matched;
+}
+
+export function isActiveLateOfficialCardReturn(offer: LateOfficialCardReturn) {
+  return ready?.matched === offer;
+}
+
+export function dismissLateOfficialCardReturn(offer: LateOfficialCardReturn) {
+  if (ready?.matched === offer) ready.cancel();
+}
+
+export function claimLateOfficialCardReturn(
+  offer: LateOfficialCardReturn, view: EspnScoreboardView, canReadDate: (date: string) => boolean,
+) {
+  if (ready?.matched !== offer) return null;
+  const game = matchingLateCard(view, ready.card, canReadDate);
+  ready.cancel();
+  return game?.key ?? null;
 }
