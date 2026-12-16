@@ -1,6 +1,7 @@
 import { isValidElement, type ReactElement, type ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import en from '@/locales/en';
+import zh from '@/locales/zh';
 
 type Effect = { run: () => void | (() => void); deps?: readonly unknown[]; cleanup?: () => void };
 type Hook =
@@ -70,7 +71,7 @@ vi.mock('react', async original => ({
 }));
 
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: (href: string) => { window.location.href = href; } }) }));
-vi.mock('@/components/LocaleProvider', () => ({ useLocale: () => ({ locale: 'en', t: en }) }));
+vi.mock('@/components/LocaleProvider', () => ({ useLocale: () => ({ locale, t: locale === 'zh' ? zh : en }) }));
 vi.mock('react-dom', () => ({ createPortal: (node: ReactNode) => { runtime.portals.push(node); return node; } }));
 import SearchInput from '@/components/SearchInput';
 
@@ -80,6 +81,7 @@ const jordan = { ...curry, id: 893, name: 'Michael Jordan', href: '/player/893',
 const archiveOnly = { ...curry, id: 767, name: 'Manute Bol', href: '/player/767', indexProvenance: null, shotCoverage: { firstSeason: '1996-97', lastSeason: '1996-97', datasetCount: 1 } };
 type Row = typeof curry | typeof jordan | typeof archiveOnly;
 let tree: ReactNode;
+let locale: "en" | "zh";
 let committedQuery: string;
 let variant: "page" | "home";
 let url: URL;
@@ -179,7 +181,7 @@ function replayEffects() {
 
 beforeEach(() => {
   runtime.hooks = []; runtime.cursor = 0; runtime.effects = []; runtime.dirty = true; nativeInput = null; typingTarget = null;
-  runtime.mounted = true; runtime.lateSetters = 0; committedQuery = ''; variant = 'page'; listeners.clear(); pointerHit = null;
+  runtime.mounted = true; runtime.lateSetters = 0; committedQuery = ''; variant = 'page'; locale = 'en'; listeners.clear(); pointerHit = null;
   vi.useFakeTimers();
   storage = new Map();
   writeHistory = vi.fn();
@@ -757,4 +759,108 @@ it.each(['pointerdown', 'focusin'])('portaled results retain the search on inter
   expect(destinations()).toContain('/player/201939');
   for (const listener of listeners.get(eventName) ?? []) listener({ target: {} }); flush();
   expect(destinations()).toEqual([]);
+});
+
+describe("SearchInput delayed response headers", () => {
+  const slow = (text: string) => {
+    const visible = nodes(runtime.portals).some(n => Array.isArray(n.props.children) && n.props.children.includes(text));
+    const announced = nodes(tree).some(n => n.props["aria-live"] === "polite" &&
+      Array.isArray(n.props.children) && n.props.children.includes(text));
+    return { visible, announced };
+  };
+
+  it.each([["page", "en", "This is taking longer than usual…"], ["home", "zh", "响应较慢，仍在等待…"]] as const)(
+    "keeps one request alive and announces slow headers in the %s %s search",
+    async (mode, language, message) => {
+      variant = mode; locale = language;
+      const headers = deferred<ReturnType<typeof response>>();
+      fetcher.mockImplementationOnce(() => headers.promise);
+      mount("Curry"); await advance(); await advance(7999);
+      expect(slow(message)).toEqual({ visible: false, announced: false });
+      await advance(1);
+      expect(slow(message)).toEqual({ visible: true, announced: true });
+      expect(signal().aborted).toBe(false);
+      await advance(9250); headers.resolve(response([curry])); await settle();
+      expect(destinations()).toEqual(["/player/201939"]);
+      expect(slow(message)).toEqual({ visible: false, announced: false });
+      expect(fetcher).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it("bounds the total from dispatch even when a late body has not had eight seconds", async () => {
+    const headers = deferred<{ ok: true; json: () => Promise<{ data: Row[] }> }>();
+    const body = deferred<{ data: Row[] }>();
+    fetcher.mockImplementationOnce(() => headers.promise);
+    mount("Curry"); await advance(); await advance(17250);
+    headers.resolve({ ok: true, json: () => body.promise }); await settle();
+    await advance(4749); expect(signal().aborted).toBe(false); expect(loading()).toBe(true);
+    await advance(1); expect(signal().aborted).toBe(true);
+    expect(loading()).toBe(false); expect(retryButton()).toBeDefined();
+    body.resolve({ data: [curry] }); await settle();
+    expect(destinations()).toEqual([]); expect(storage.has("nba-search-history")).toBe(false);
+    expect(vi.getTimerCount()).toBe(0); expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it("keeps an eight-second body limit when headers arrive during the grace period", async () => {
+    const headers = deferred<{ ok: true; json: () => Promise<{ data: Row[] }> }>();
+    const body = deferred<{ data: Row[] }>();
+    fetcher.mockImplementationOnce(() => headers.promise);
+    mount("Curry"); await advance(); await advance(9400);
+    headers.resolve({ ok: true, json: () => body.promise }); await settle();
+    await advance(7999); expect(signal().aborted).toBe(false);
+    await advance(1); expect(signal().aborted).toBe(true);
+    expect(retryButton()).toBeDefined(); body.resolve({ data: [curry] }); await settle();
+    expect(destinations()).toEqual([]); expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("retries immediately after a late non-success status, without a second request until activated", async () => {
+    const headers = deferred<{ ok: false }>();
+    fetcher.mockImplementationOnce(() => headers.promise);
+    mount("Curry"); await advance(); await advance(9400);
+    expect(retryButton()).toBeUndefined();
+    headers.resolve({ ok: false }); await settle();
+    expect(loading()).toBe(false); expect(vi.getTimerCount()).toBe(0);
+    expect(fetcher).toHaveBeenCalledOnce();
+    retryClick(); await advance(); expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(destinations()).toEqual(["/player/201939"]);
+  });
+
+  it.each(["escape", "clear", "edit", "navigation", "unmount"] as const)("cancels slow headers on %s without saving or showing the late outcome", async action => {
+    const headers = deferred<ReturnType<typeof response>>();
+    fetcher.mockImplementationOnce(() => headers.promise);
+    mount("Curry"); await advance(); await advance(8000);
+    expect(slow("This is taking longer than usual…").visible).toBe(true);
+    if (action === "escape") { key("Escape"); expect(query()).toBe("Curry"); }
+    else if (action === "clear") clear();
+    else if (action === "edit") type("James");
+    else if (action === "navigation") navigate("James");
+    else unmount();
+    expect(signal().aborted).toBe(true);
+    headers.resolve(response([curry])); await settle();
+    expect(storage.has("nba-search-history")).toBe(false);
+    expect(destinations()).not.toContain("/player/201939");
+    if (action === "edit" || action === "navigation") {
+      await advance(); expect(destinations()).toEqual(["/player/2544"]);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    } else expect(fetcher).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(runtime.lateSetters).toBe(0);
+  });
+});
+
+it("keeps an explicit retry in-place, names the slow wait, and times out silent headers at 22 seconds", async () => {
+  const headers = deferred<ReturnType<typeof response>>();
+  fetcher.mockResolvedValueOnce({ ok: false }).mockImplementationOnce(() => headers.promise);
+  mount("Curry"); await advance(); retryClick(); await advance();
+  await advance(8_000);
+  expect(nodes(tree).find(n => n.type === "strong" && n.props.children === "This is taking longer than usual…")).toBeDefined();
+  expect(retryButton()?.props["aria-disabled"]).toBe(true);
+  retryClick();
+  await advance(13_999); expect(signal(1).aborted).toBe(false);
+  await advance(1); expect(signal(1).aborted).toBe(true);
+  expect(retryButton()?.props["aria-disabled"]).toBeUndefined();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  headers.resolve(response([curry])); await settle();
+  expect(destinations()).toEqual([]); expect(vi.getTimerCount()).toBe(0);
 });

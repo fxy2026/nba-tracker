@@ -24,6 +24,9 @@ function finishPress(ref: { current: ErrorPress | null }, setHeld: (value: Error
 const SEARCH_HISTORY_KEY = "nba-search-history";
 const MAX_HISTORY = 5;
 const SEARCH_ATTACH_EVENT = "nba-search-attach";
+const SEARCH_SLOW_HEADERS_MS = 8_000;
+const SEARCH_BODY_MAX_MS = 8_000;
+const SEARCH_TOTAL_MAX_MS = 22_000;
 type SearchComposition = { composing: boolean; imeEnter: boolean; uncertainEnd: boolean };
 
 // A parser-time guard, before this form's first interactive control. Keep
@@ -148,6 +151,7 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
   const [popupPosition, setPopupPosition] = useState<SelectPopupPosition | null>(null);
   const [heldErrorPress, setHeldErrorPress] = useState<ErrorPressKind | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
+  const [slowHeaders, setSlowHeaders] = useState(false);
   const id = useId();
   const listId = `${id}-players`;
   const formRef = useRef<HTMLFormElement>(null);
@@ -235,6 +239,7 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
     setSelectedIndex(-1);
     setShowDropdown(false);
     setLoading(false);
+    setSlowHeaders(false);
     setError(false);
   }, [initialQuery]);
 
@@ -252,6 +257,7 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
     setSelectedIndex(-1);
     setShowDropdown(false);
     setLoading(false);
+    setSlowHeaders(false);
     setError(false);
   }
   function adoptUnobservedInput() {
@@ -530,7 +536,19 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
   }
   function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
     if (trackEnter(event) || composing.current || isCompositionKey(event)) return;
-    if (event.key === "Escape") { event.preventDefault(); dismiss(); return; }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (slowHeaders) {
+        requestRef.current?.abort();
+        retryInProgress.current = false;
+        setSlowHeaders(false);
+        setLoading(false);
+        // Keep the query and allow an explicit retry when the field reopens.
+        setError(true);
+      }
+      dismiss();
+      return;
+    }
     if (event.key === "Tab") {
       if (adoptUnobservedInput() || !showRetry || event.shiftKey) dismiss();
       return;
@@ -564,34 +582,55 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
   useEffect(() => {
     const controller = new AbortController();
     requestRef.current = controller;
-    let deadline: ReturnType<typeof setTimeout> | undefined;
     if (heldDraft.current || hasDraft || knownFieldValue.current !== query || !canSearchPlayers(query)) {
       return () => controller.abort();
     }
 
+    let slowNotice: ReturnType<typeof setTimeout> | undefined;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    function clearClocks() {
+      clearTimeout(slowNotice);
+      clearTimeout(deadline);
+    }
     function invalidated() {
       return controller.signal.aborted || requestRef.current !== controller ||
         adoptUnobservedInput() || heldDraft.current || knownFieldValue.current !== query;
+    }
+    function expire() {
+      if (invalidated()) return;
+      controller.abort();
+      retryInProgress.current = false;
+      setSlowHeaders(false);
+      setLoading(false);
+      setError(true);
+      setShowDropdown(allowOpen.current);
     }
     const debounce = setTimeout(async () => {
       if (invalidated()) return;
       setLoading(true);
       if (!retryInProgress.current) setError(false);
       setShowDropdown(allowOpen.current);
-      deadline = setTimeout(() => {
+      const totalExpiresAt = performance.now() + SEARCH_TOTAL_MAX_MS;
+      slowNotice = setTimeout(() => {
         if (invalidated()) return;
-        controller.abort();
-        retryInProgress.current = false;
-        setLoading(false);
-        setError(true);
-        setShowDropdown(allowOpen.current);
-      }, 8000);
+        if (allowOpen.current) setSlowHeaders(true);
+        else expire(); // A previously dismissed search need not use the grace period.
+      }, SEARCH_SLOW_HEADERS_MS);
+      deadline = setTimeout(expire, SEARCH_TOTAL_MAX_MS);
       try {
         const response = await fetch(`/api/players/search?q=${encodeURIComponent(query.trim())}&limit=${limit}`, { signal: controller.signal });
         if (invalidated()) return;
+        const headersAt = performance.now();
+        if (headersAt >= totalExpiresAt) { expire(); return; }
+        clearClocks();
         if (!response.ok) throw new Error("Search unavailable");
+        // Start the existing JSON limit at receipt of the headers, and never
+        // let delivery exceed the total budget even if timers were throttled.
+        const bodyExpiresAt = Math.min(totalExpiresAt, headersAt + SEARCH_BODY_MAX_MS);
+        deadline = setTimeout(expire, bodyExpiresAt - headersAt);
         const json: { data?: unknown } = await response.json();
         if (invalidated()) return;
+        if (performance.now() >= bodyExpiresAt) { expire(); return; }
         if (!Array.isArray(json.data)) throw new Error("Invalid search response");
         if (json.data.some((row) => !isPlayerSearchResult(row))) throw new Error("Invalid player identity");
         const unique = new Set<number>();
@@ -614,24 +653,26 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
           setShowDropdown(allowOpen.current);
         }
       } finally {
-        clearTimeout(deadline);
+        clearClocks();
         if (!invalidated()) {
           retryInProgress.current = false;
+          setSlowHeaders(false);
           setLoading(false);
         }
       }
     }, 250);
-    return () => {
-      controller.abort();
+    controller.signal.addEventListener("abort", () => {
       clearTimeout(debounce);
-      clearTimeout(deadline);
-    };
+      clearClocks();
+    }, { once: true });
+    return () => controller.abort();
   // eslint-disable-next-line react-hooks/exhaustive-deps -- reconciliation reads only the live DOM, stable refs and state setters
   }, [query, initialQuery, limit, retry, hasDraft]);
 
   const hasResults = resultMenu && !showErrorPanel && !loading && results.length > 0;
   const errorLabel = isZh ? "搜索暂时不可用" : "Search is temporarily unavailable";
-  const status = loading ? (isZh ? "正在搜索…" : "Searching…") : error ? errorLabel : `${results.length} ${isZh ? "位球员" : results.length === 1 ? "player" : "players"}`;
+  const waitingLabel = isZh ? "响应较慢，仍在等待…" : "This is taking longer than usual…";
+  const status = loading ? (slowHeaders ? waitingLabel : isZh ? "正在搜索…" : "Searching…") : error ? errorLabel : `${results.length} ${isZh ? "位球员" : results.length === 1 ? "player" : "players"}`;
 
   return (
     <div ref={wrapperRef} className={`${styles.root} ${variant === "home" ? styles.home : ""}`} data-player-search={variant}>
@@ -695,8 +736,10 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
       <span className="sr-only" aria-live="polite">{resultMenu && !settledErrorPanel ? status : ""}{showRetry && (isZh ? "。使用 Tab 移至重试，或按回车重试。" : ". Use Tab to reach Try again, or press Enter to retry.")}</span>
       {/* Keep the error action in the field's native tab order, not at the end of the body. */}
       {showErrorPanel && <div ref={errorPanelRef} className={`${styles.hint} ${styles.error}${hiddenErrorSpace ? ` ${styles.errorFootprint}` : ""}`} aria-busy={loading} aria-hidden={hiddenErrorSpace || undefined}>
-        <strong>{errorLabel}</strong>
-        {isZh ? "请稍后重试，输入的内容会保留。" : "Please try again. Your search is still here."}
+        <strong>{slowHeaders ? waitingLabel : errorLabel}</strong>
+        {slowHeaders
+          ? (isZh ? "可以改词或清空来取消。" : "Edit or clear to cancel.")
+          : (isZh ? "请稍后重试，输入的内容会保留。" : "Please try again. Your search is still here.")}
         <div className={styles.errorActions}>
           <button
             ref={retryButtonRef} type="button" className={styles.retry} aria-disabled={!showRetry || undefined} tabIndex={showRetry ? undefined : -1}
