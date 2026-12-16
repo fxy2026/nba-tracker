@@ -36,16 +36,55 @@ export default function HomeClient({ initialDate, initialGames, initialLiveObser
   const router = useRouter();
   const explicitDate = searchParams.get("date");
   const chosenTimeZone = explicitTimeZone(searchParams.get("tz"));
-  const [selectedDate, setSelectedDate] = useState(initialDate);
+  const [storedDate, setSelectedDate] = useState(initialDate);
+  const [storedZone, setStoredZone] = useState(chosenTimeZone);
+  // A link can change date and zone together. The new GamesList scope must
+  // not mount with the old zone's date before the URL effect has run.
+  const selectedDate = storedZone === chosenTimeZone ? storedDate
+    : selectedDateFromUrl(explicitDate, "") || dateInTz(new Date(), chosenTimeZone ?? getLocalTz());
   const [localDay, setLocalDay] = useState<LocalDay | null>(null);
   // An explicit date, including a clicked Today chip, is a pinned calendar
   // view. Only the undated URL (or its existing invalid-date fallback) follows
   // the clock. The ref also protects a click before router.push has committed.
   const followsToday = useRef(!selectedDateFromUrl(explicitDate, ""));
+  const dateIntent = useRef<{ latest: string; zone?: string; superseded: Set<string> } | null>(null);
   const selectDate = useCallback((date: string) => {
+    const previous = dateIntent.current;
+    const superseded = previous && previous.zone === chosenTimeZone ? previous.superseded : new Set<string>();
+    if (previous && previous.zone === chosenTimeZone && previous.latest !== date) superseded.add(previous.latest);
+    superseded.delete(date);
+    dateIntent.current = { latest: date, zone: chosenTimeZone, superseded };
     followsToday.current = false;
+    setStoredZone(chosenTimeZone);
     setSelectedDate(date);
-  }, [setSelectedDate]);
+  }, [chosenTimeZone, setSelectedDate, setStoredZone]);
+
+  const selectLinkedDate = useCallback((date: string, zone?: string) => {
+    // A cross-zone link is applied as a date+zone pair when its URL commits.
+    // Starting its day under the current zone would request the wrong slate.
+    if (zone === chosenTimeZone) selectDate(date);
+  }, [chosenTimeZone, selectDate]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const homePath = window.location?.pathname;
+    function onHistoryRestore() {
+      const intent = dateIntent.current;
+      dateIntent.current = null;
+      if (!intent || !window.location || window.location.pathname !== homePath) return;
+      const query = new URLSearchParams(window.location.search);
+      const zone = explicitTimeZone(query.get("tz"));
+      if (zone !== intent.zone) return;
+      // Back/Forward can restore another entry with the same visible URL;
+      // then searchParams does not have to change to accept the restoration.
+      const pinned = selectedDateFromUrl(query.get("date"), "");
+      followsToday.current = !pinned;
+      setStoredZone(zone);
+      setSelectedDate(pinned || dateInTz(new Date(), zone ?? getLocalTz()));
+    }
+    window.addEventListener("popstate", onHistoryRestore, true);
+    return () => window.removeEventListener("popstate", onHistoryRestore, true);
+  }, []);
   // localTz() reads Intl at runtime → unknowable during SSR (server resolves to
   // UTC, client to the browser tz). Gate every tz-dependent branch behind this
   // post-mount flag so server HTML and the client's first paint agree; otherwise
@@ -63,10 +102,17 @@ export default function HomeClient({ initialDate, initialGames, initialLiveObser
   // Keep explicit date links and browser Back/Forward in sync. A bare Home URL
   // resolves to local today only after mount, preserving the SSR first paint.
   useEffect(() => {
-    followsToday.current = !selectedDateFromUrl(explicitDate, "");
-    const nextDate = selectedDateFromUrl(explicitDate, dateInTz(new Date(), chosenTimeZone ?? getLocalTz()));
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- sync controlled date from navigation after hydration
+    const pinned = selectedDateFromUrl(explicitDate, "");
+    const intent = dateIntent.current;
+    // Next can commit a prior local address while another date is already
+    // selected. Only positively identified superseded local dates in the
+    // same zone are stale; new addresses and browser history are not.
+    if (intent && intent.zone === chosenTimeZone && intent.superseded.has(pinned)) return;
+    dateIntent.current = null;
+    followsToday.current = !pinned;
+    const nextDate = pinned || dateInTz(new Date(), chosenTimeZone ?? getLocalTz());
     setSelectedDate(nextDate);
+    setStoredZone(chosenTimeZone);
   }, [explicitDate, chosenTimeZone]);
 
   useEffect(() => observeLocalDay(chosenTimeZone, day => {
@@ -110,6 +156,7 @@ export default function HomeClient({ initialDate, initialGames, initialLiveObser
         key={gamesTimeZone}
         timeZone={chosenTimeZone}
         selectedDate={selectedDate}
+        onDateNavigate={selectLinkedDate}
         initialGames={gamesTimeZone === "America/New_York" && selectedDate === initialDate ? initialGames : undefined}
         initialLiveObservations={gamesTimeZone === "America/New_York" && selectedDate === initialDate ? initialLiveObservations : undefined}
         readyToFetch={mounted}
