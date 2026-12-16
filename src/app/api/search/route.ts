@@ -3,6 +3,7 @@ import { getPlayerIndexSnapshot } from "@/lib/api";
 import { expandQuery } from "@/lib/playerAliases";
 import { normalizePlayerSearchText } from "@/lib/player-search-text";
 import { TEAM_META } from "@/lib/teams";
+import { teamCodeForChineseScoreName } from "@/lib/score-team-presentation";
 import { ALL_TIME_LEADERS } from "@/lib/allTimeLeaders";
 import { ICONIC_SEASONS, findIconicSeason } from "@/lib/iconicSeasons";
 import { getAccolades } from "@/lib/playerAccolades";
@@ -130,19 +131,23 @@ export async function GET(request: Request) {
 
     const players = snapshot.players;
 
-    // Expand colloquial / Chinese nicknames into matchable name fragments.
-    const queries = expandQuery(q).map(normalizePlayerSearchText);
+    const exactTeam = teamCodeForChineseScoreName(q);
+    // Only a complete known Chinese scoreboard label opts out of name aliases.
+    const queries = exactTeam ? [] : expandQuery(q).map(normalizePlayerSearchText);
 
-    // Team-name search: queries like "Lakers" or "湖人 center" should match
-    // every player on that team. Collect matching team tricodes.
+    // Preserve the legacy English/team-code search only for ordinary terms.
+    // Chinese scoreboard labels must be complete, not combined with other words.
     const matchedTeams = new Set<string>();
-    for (const [tri, meta] of Object.entries(TEAM_META)) {
-      const haystack = normalizePlayerSearchText(`${meta.city} ${meta.name} ${tri}`);
-      if (queries.some((qq) => haystack.includes(qq))) matchedTeams.add(tri);
+    if (!exactTeam) {
+      for (const [tri, meta] of Object.entries(TEAM_META)) {
+        const haystack = normalizePlayerSearchText(`${meta.city} ${meta.name} ${tri}`);
+        if (queries.some((qq) => haystack.includes(qq))) matchedTeams.add(tri);
+      }
     }
 
     const results = players
       .filter((p) => {
+        if (exactTeam) return p.teamAbbr === exactTeam;
         const full = normalizePlayerSearchText(`${p.firstName} ${p.lastName}`);
         const reversed = normalizePlayerSearchText(`${p.lastName} ${p.firstName}`);
         const last = normalizePlayerSearchText(p.lastName);
@@ -172,7 +177,7 @@ export async function GET(request: Request) {
     // Also search retired legends — lets queries like "Jordan" or "Kobe"
     // resolve. Only those with a verified personId (so they have a real
     // headshot + /legends/[id] page).
-    const legendResults = ALL_TIME_LEADERS
+    const legendResults = exactTeam ? [] : ALL_TIME_LEADERS
       .filter((p) => !p.active && p.personId > 0)
       .filter((p) => {
         const full = normalizePlayerSearchText(p.name);
@@ -207,7 +212,7 @@ export async function GET(request: Request) {
     // Match by name OR season year OR season string.
     const lowerQ = q.toLowerCase();
     const queryNum = parseInt(q, 10);
-    const seasonResults = ICONIC_SEASONS
+    const seasonResults = exactTeam ? [] : ICONIC_SEASONS
       .filter((s) => {
         const full = normalizePlayerSearchText(s.name);
         const last = normalizePlayerSearchText(s.name.split(" ").slice(-1)[0]);
