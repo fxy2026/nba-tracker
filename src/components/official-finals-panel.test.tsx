@@ -2,7 +2,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { EspnScoreboardView, EspnScoreGame } from "@/lib/espn-scoreboard";
 import EspnScoreboard from "./EspnScoreboard";
-import { fetchOfficial, revealOfficialLookupFeedback, watchOfficialLookupReading, restoreLookupReading, captureLookupReading } from "./OfficialFinalsPanel";
+import { lateReturnOffset } from "./OfficialLateReturnButton";
+import { fetchOfficial, revealOfficialLookupFeedback, watchOfficialLookupReading, restoreLookupReading, captureLookupReading, safeLateReturnShift } from "./OfficialFinalsPanel";
 
 import { canRecheckOfficialCard, recheckTimerDelay } from "./OfficialFinalsPanel";
 import type { NbaPublicFinal } from "@/lib/nba-public-finals";
@@ -268,4 +269,34 @@ it("rearms an early expiry wake and expires exactly at or after the deadline", (
   expect(recheckTimerDelay(30000, 29999.75)).toBe(1);
   expect(recheckTimerDelay(30000, 30000)).toBe(0);
   expect(recheckTimerDelay(30000, 75000)).toBe(0);
+});
+
+it("keeps the late return over unused viewport space and away from visible controls", () => {
+  const dock = { left: 100, right: 355, top: 678, bottom: 724 };
+  expect(lateReturnOffset(dock, [{ left: 0, right: 375, top: 756, bottom: 812 }], 128)).toBe(0);
+  expect(lateReturnOffset(dock, [{ left: 280, right: 375, top: 680, bottom: 728 }], 128)).toBe(58);
+  expect(lateReturnOffset(dock, [{ left: 0, right: 375, top: 0, bottom: 812 }], 128)).toBeNull();
+  expect(lateReturnOffset(dock, [], 700)).toBeNull();
+  expect(lateReturnOffset({ ...dock, top: 688, bottom: 732 }, [
+    { left: 0, right: 375, top: 617, bottom: 631 },
+    { left: 0, right: 375, top: 724, bottom: 916 },
+  ], 128)).toBe(16);
+});
+
+it("chooses an uncluttered repeat-tap landing inside the original card visibility window", () => {
+  const blockers = [{ top: 680, bottom: 730 }, { top: 770, bottom: 790 }];
+  expect(safeLateReturnShift(0, -100, 90, 710, blockers)).toBe(-55);
+  expect(safeLateReturnShift(0, -12, 12, 710, blockers)).toBeNull();
+  expect(safeLateReturnShift(-5, -40, 40, 710, [])).toBe(-5);
+});
+
+it("uses the measured lower dock strip without encroaching on the bottom navigation", () => {
+  const dock = { left: 212, right: 363, top: 688, bottom: 732 };
+  const surrounding = [
+    { left: 0, right: 375, top: 0, bottom: 694 },
+    { left: 0, right: 375, top: 755, bottom: 812 },
+  ];
+  expect(lateReturnOffset(dock, surrounding, 116)).toBeNull();
+  expect(lateReturnOffset(dock, surrounding, 116, 747)).toBe(-14);
+  expect(lateReturnOffset(dock, surrounding, 116, 745)).toBeNull();
 });

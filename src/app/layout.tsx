@@ -162,6 +162,8 @@ export default async function RootLayout({
             }}
           />
           <Navbar />
+          {/* Keep the late return in native Tab order without making main its fixed-position container. */}
+          <div id="late-official-return-root" className="contents" />
           <main id="main-content" tabIndex={-1} className="flex-1 relative">
             {/* Global aurora mesh — visible behind every page, gives glass tiles something to refract.
                 Perf: changed from `fixed` (composites with every scroll on slow GPUs) to a static

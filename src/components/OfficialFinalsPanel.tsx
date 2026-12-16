@@ -1,7 +1,12 @@
-import { Component, createContext, useContext, useEffect, useEffectEvent, useId, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
+import { Component, createContext, useContext, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { offsetCalendarDate } from "@/lib/calendar-date";
 import { createZonedCalendarDate } from "@/lib/zoned-calendar-date";
-import { subscribeToOfficialCardReturn, takeOfficialCardReturn } from "./official-card-return";
+import { createPortal, flushSync } from "react-dom";
+import {
+  claimLateOfficialCardReturn, dismissLateOfficialCardReturn, isActiveLateOfficialCardReturn, offerLateOfficialCardReturn,
+  subscribeToOfficialCardReturn, takeOfficialCardReturn, type LateOfficialCardReturn,
+} from "./official-card-return";
+import OfficialLateReturnButton, { lateReturnTapMargin, stickyDateBandBottom, type LateReturnTouch } from "./OfficialLateReturnButton";
 import type { NbaPublicFinal } from "@/lib/nba-public-finals";
 import { matchOfficialFinalForCard } from "@/lib/official-finals-card-match";
 import type { EspnScoreGame, EspnScoreboardView } from "@/lib/espn-scoreboard";
@@ -424,12 +429,32 @@ function OfficialRecheck({ offer, view, card, zh, dismiss, request }: {
   </div></LookupReadingBoundary>;
 }
 
+const clickable = "a[href],button,input,select,textarea,label,[role=button],[role=link],summary,[contenteditable]";
+export function safeLateReturnShift(ideal: number, minimum: number, maximum: number, y: number, blockers: readonly { top: number; bottom: number }[]) {
+  if (minimum > maximum) return null;
+  const nearby = blockers.filter(rect => rect.top - lateReturnTapMargin <= y + maximum && rect.bottom + lateReturnTapMargin >= y + minimum);
+  const choices = [Math.min(maximum, Math.max(minimum, ideal)), minimum, maximum];
+  for (const { top, bottom } of nearby) choices.push(top - y - lateReturnTapMargin - 1, bottom - y + lateReturnTapMargin + 1);
+  return choices.filter(shift => shift >= minimum && shift <= maximum &&
+    nearby.every(rect => rect.bottom + lateReturnTapMargin < y + shift || rect.top - lateReturnTapMargin > y + shift))
+    .sort((a, b) => Math.abs(a - ideal) - Math.abs(b - ideal))[0] ?? null;
+}
+
+function repeatTapBlockers(touch: LateReturnTouch) {
+  return Array.from(document.querySelectorAll<HTMLElement>(clickable))
+    .filter(node => !node.closest("[data-late-official-return],[hidden],[inert]"))
+    .map(node => node.getBoundingClientRect())
+    .filter(rect => rect.height > 0 && rect.width > 0 &&
+      touch.x > rect.left - lateReturnTapMargin && touch.x < rect.right + lateReturnTapMargin);
+}
+
 export default function OfficialFinalsPanel({ view, zh, children }: {
   view: EspnScoreboardView; zh: boolean; children?: (lookup: OfficialCardAction) => ReactNode;
 }) {
   const current = useSyncExternalStore(watchDate, easternToday, serverDate);
   const returnScope = useId();
   const [offer, setOffer] = useState<RecheckOffer | null>(null);
+  const [lateReturn, setLateReturn] = useState<LateOfficialCardReturn | null>(null);
   const recheckRequest = useRef<AbortController | null>(null);
   function cancelRecheck() {
     recheckRequest.current?.abort();
@@ -440,6 +465,7 @@ export default function OfficialFinalsPanel({ view, zh, children }: {
     if (!current) return;
     const returned: { final?: NbaPublicFinal } = {};
     const key = takeOfficialCardReturn(view, canReadOfficialDate, final => { returned.final = final; });
+    setLateReturn(offerLateOfficialCardReturn(view, canReadOfficialDate));
     const game = key ? view.games.find(row => row.key === key) : null;
     if (!game || !easternCardDate(view, game, current)) return;
     const trigger = document.getElementById(returnScope + key);
@@ -466,6 +492,61 @@ export default function OfficialFinalsPanel({ view, zh, children }: {
     schedule();
     return () => { unsubscribe(); cancelAnimationFrame(frame); };
   }, [current, view]);
+  useLayoutEffect(() => {
+    // Once shown, even an intermediate committed invalid view must retire
+    // the offer. Its stale click cannot claim another view during a frame.
+    if (lateReturn && isActiveLateOfficialCardReturn(lateReturn)) offerLateOfficialCardReturn(view, canReadOfficialDate);
+  }, [lateReturn, view, current]);
+  function returnOnRequest(offer: LateOfficialCardReturn, touch: LateReturnTouch | null, inline: HTMLButtonElement | null) {
+    if (offerLateOfficialCardReturn(view, canReadOfficialDate) !== offer) { setLateReturn(null); return; }
+    const game = view.games.find(row => row.key === offer.key);
+    const trigger = game ? document.getElementById(returnScope + game.key) : null;
+    const card = trigger?.closest("article");
+    if (!game || !easternCardDate(view, game, current) || !(trigger instanceof HTMLButtonElement) ||
+        trigger.disabled || !card || card.closest("[hidden],[inert]")) return;
+    const css = getComputedStyle(document.documentElement);
+    const offset = window.visualViewport?.offsetTop ?? 0;
+    const top = offset + (parseFloat(css.scrollPaddingTop) || 0);
+    const bottom = offset + (window.visualViewport?.height ?? window.innerHeight) - (parseFloat(css.scrollPaddingBottom) || 0);
+    const positions = () => {
+      const cardTop = card.getBoundingClientRect().top, buttonBottom = trigger.getBoundingClientRect().bottom;
+      const ideal = cardTop >= top && buttonBottom <= bottom ? 0 : buttonBottom - cardTop <= bottom - top
+        ? (cardTop + buttonBottom - top - bottom) / 2 : cardTop - top;
+      return { cardTop, buttonBottom, ideal };
+    };
+    const decideShift = () => {
+      const { cardTop, buttonBottom, ideal } = positions();
+      if (!touch) return ideal;
+      const scrollLimit = (document.scrollingElement?.scrollHeight ?? window.innerHeight) - window.innerHeight;
+      return safeLateReturnShift(ideal, Math.max(buttonBottom - bottom, -window.scrollY),
+        Math.min(cardTop - top, scrollLimit - window.scrollY), touch.y, repeatTapBlockers(touch));
+    };
+    let shift: number | null;
+    if (inline && touch) {
+      // The date band can grow during the press. An old coordinate may no
+      // longer be safe even though the original button still owns the tap.
+      const dateBottom = stickyDateBandBottom(document);
+      if (dateBottom > 0 && touch.y <= dateBottom + lateReturnTapMargin) return;
+      // Measure the actual layout with this row out of flow. Do not consume
+      // the offer, remove the focused node or move the user if no safe landing
+      // remains. The temporary style is restored in the same activation.
+      const previousPosition = inline.style.position;
+      try {
+        inline.style.position = "absolute";
+        shift = decideShift();
+      } finally {
+        inline.style.position = previousPosition;
+      }
+    } else shift = decideShift();
+    if (shift === null || !Number.isFinite(shift)) return;
+    if (!claimLateOfficialCardReturn(offer, view, canReadOfficialDate)) { setLateReturn(null); return; }
+    if (inline) {
+      flushSync(() => setLateReturn(null));
+      if (!touch) shift = positions().ideal;
+    } else setLateReturn(null);
+    if (shift) window.scrollBy({ top: shift, behavior: "instant" });
+    trigger.focus({ preventScroll: true });
+  }
   const [selection, setSelection] = useState<Lookup | null>(null);
   const [feedback, setFeedback] = useState<{ intent: Lookup; phase: LookupFeedback } | null>(null);
   const dates = [...new Set(view.games.map(game => easternCardDate(view, game, current))
@@ -523,7 +604,11 @@ export default function OfficialFinalsPanel({ view, zh, children }: {
         <OfficialRecheck offer={offer} view={view} card={game} zh={zh} dismiss={cancelRecheck} request={recheckRequest} />}
     </>;
   };
+  const portalHost = lateReturn && typeof document !== "undefined"
+    ? document.getElementById("late-official-return-root") : null;
   return <CardLookupContext.Provider value={{ view, lookup }}>
+    {portalHost && lateReturn && isActiveLateOfficialCardReturn(lateReturn) && createPortal(<OfficialLateReturnButton offer={lateReturn} zh={zh} dismiss={dismissLateOfficialCardReturn}
+      activate={(touch, inline) => returnOnRequest(lateReturn, touch, inline)} />, portalHost)}
     {dates.length > 0 && <div className="mb-4 space-y-1 rounded-xl border border-border bg-bg-card p-1">
       {dates.map(date => <OfficialDisclosure key={[view.date, view.timeZone, date, zh].join(":")}
         label={label} zh={zh} context={zh ? "美东 " + date : date + " ET"}
