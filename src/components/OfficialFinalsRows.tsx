@@ -148,6 +148,42 @@ function PlayerTable({ side, away, zh, verified }: {
   </table>;
 }
 
+const leaderMetrics = [
+  { key: "points", zh: "得分", en: "Points" },
+  { key: "reboundsTotal", zh: "篮板", en: "Rebounds" },
+  { key: "assists", zh: "助攻", en: "Assists" },
+] as const;
+
+function TeamLeaders({ away, home, zh }: { away: NbaPublicBoxSide; home: NbaPublicBoxSide; zh: boolean }) {
+  const columns = "grid grid-cols-[min(7.5em,34%)_minmax(0,1fr)_minmax(0,1fr)] gap-x-2 supports-[grid-template-columns:subgrid]:col-span-3 supports-[grid-template-columns:subgrid]:grid-cols-subgrid";
+  const sides = [away, home];
+  const labels = [zh ? `客队 ${away.tricode}` : `Away ${away.tricode}`, zh ? `主队 ${home.tricode}` : `Home ${home.tricode}`];
+  return <details className="group my-1 border border-border">
+    <summary className="flex min-h-[44px] cursor-pointer list-none items-center justify-between gap-2 px-2 text-sm font-semibold text-accent hover:bg-bg-hover [&::-webkit-details-marker]:hidden">
+      {zh ? "两队单项最高" : "Team leaders"}
+      <span aria-hidden="true"><span className="group-open:hidden">+</span><span className="hidden group-open:inline">−</span></span>
+    </summary>
+    <div className="px-2 pb-1 text-xs leading-4 [overflow-wrap:anywhere] supports-[grid-template-columns:subgrid]:grid supports-[grid-template-columns:subgrid]:grid-cols-[fit-content(34%)_minmax(0,1fr)_minmax(0,1fr)] supports-[grid-template-columns:subgrid]:gap-x-2">
+      <div className={`${columns} text-text-secondary`} aria-hidden="true"><span />{labels.map(label => <span key={label}>{label}</span>)}</div>
+      <dl className="divide-y divide-border/60 supports-[grid-template-columns:subgrid]:col-span-3 supports-[grid-template-columns:subgrid]:grid supports-[grid-template-columns:subgrid]:grid-cols-subgrid">
+        {leaderMetrics.map(metric => <div key={metric.key} className={`${columns} min-w-0 py-1`}>
+          <dt className="min-w-0 font-semibold [overflow-wrap:anywhere]">{zh ? metric.zh : metric.en}</dt>
+          {sides.map((side, index) => {
+            const value = Math.max(0, ...side.players.map(player => player.statistics[metric.key]));
+            const names = value ? side.players.filter(player => player.statistics[metric.key] === value)
+              .map(player => `${player.firstName} ${player.familyName}`).join(zh ? "；" : "; ") : "";
+            return <dd key={side.teamId} className="min-w-0 [overflow-wrap:anywhere]">
+              <span className="sr-only">{labels[index]}: </span>
+              {value ? <><strong className="tabular-nums">{value}</strong>{" "}{names}</>
+                : <span className="text-text-secondary">{zh ? "没有高于 0 的记录" : "No value above 0"}</span>}
+            </dd>;
+          })}
+        </div>)}
+      </dl>
+    </div>
+  </details>;
+}
+
 export function officialBox(value: unknown, selected: NbaPublicFinal, zone: string, zh: boolean, reloadDay?: () => void) {
   const body = value as OfficialFinalsGameView | null;
   if (body?.status !== "ready" || body.kind !== "game" || body.complete !== false || body.date !== selected.gameDate ||
@@ -184,6 +220,7 @@ export function officialBox(value: unknown, selected: NbaPublicFinal, zone: stri
   return <div className="pb-2">
     <p className="text-xs text-text-secondary">{zh ? "仅列有上场时间的球员。" : "Only players with recorded minutes are shown."}</p>
     {timingNote && <p className="text-xs text-text-secondary">{timingNote}</p>}
+    <TeamLeaders key={game.nbaGameId} away={game.away} home={game.home} zh={zh} />
     <PlayerTable side={game.away} away zh={zh} verified={verified} />
     <PlayerTable side={game.home} away={false} zh={zh} verified={verified} />
     <Receipt source={source} zone={zone} zh={zh} box />
