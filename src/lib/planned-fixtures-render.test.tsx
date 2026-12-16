@@ -10,7 +10,7 @@ vi.mock('react', async original => ({ ...await original<typeof import('react')>(
 }, useEffect: (run: () => void | (() => void), deps: unknown[]) => runtime.effects.push({ run, deps }) }));
 vi.mock('@/components/LocaleProvider', () => ({ useLocale: () => ({ locale: runtime.locale, t: getTranslations(runtime.locale as 'en' | 'zh') }) }));
 vi.mock('@/lib/timezone', async original => ({ ...await original<typeof import('@/lib/timezone')>(), localTz: () => 'Asia/Shanghai' }));
-import Panel, { PlannedFixtureSection } from '@/components/PlannedFixtures';
+import Panel, { PlannedFixtureSection, UpcomingFocusBoundary } from '@/components/PlannedFixtures';
 import { getPlannedFixtureView } from './planned-fixtures-server';
 const result = (team = 'LAL') => getPlannedFixtureView({ mode: 'upcoming', team, from: '2026-10-03', limit: 8, timeZone: 'Asia/Shanghai' }, [], null);
 function render(team = 'LAL') { runtime.cursor = 0; runtime.effects = []; const tree = Panel({ team }); return { tree, html: renderToStaticMarkup(tree) }; }
@@ -148,3 +148,35 @@ it('reports failed/malformed responses and Retry recovers', async () => {
   await settle();
   expect(render().html).toContain('2026-27 planned schedule');
 });
+
+it('hands the same request-scoped focus boundary from loading to the actual populated list', async () => {
+  let resolve!: (value: Response) => void;
+  vi.mocked(fetch).mockImplementation(() => new Promise(done => { resolve = done; }));
+  render(); runtime.effects[0].run();
+  const pending = render().tree;
+  expect(isValidElement<{ revealed: boolean }>(pending) && pending.type === UpcomingFocusBoundary && !pending.props.revealed).toBe(true);
+  effect();
+  resolve(Response.json(result()));
+  await settle();
+  const ready = render();
+  expect(isValidElement<{ revealed: boolean }>(ready.tree) && ready.tree.type === UpcomingFocusBoundary && ready.tree.props.revealed).toBe(true);
+  expect(isValidElement(pending) && isValidElement(ready.tree) && pending.key === ready.tree.key).toBe(true);
+  expect(ready.html).toContain('2026-27 planned schedule');
+});
+
+it.each(['empty snapshot', 'request error', 'canonical fallback'])(
+  'removes the pending focus boundary on %s without changing the existing result', async kind => {
+    vi.mocked(fetch).mockResolvedValue(kind === 'request error' ? new Response(null, { status: 503 }) : Response.json({
+      ...result(), fixtures: [], nextAvailableDate: null, ...(kind === 'canonical fallback' ? { state: 'canonical' } : {}),
+    }));
+    render(); runtime.effects[0].run();
+    const pending = render().tree;
+    expect(isValidElement(pending) && pending.type === UpcomingFocusBoundary).toBe(true);
+    effect(); await settle();
+    const settled = render();
+    expect(isValidElement(settled.tree) && settled.tree.type === UpcomingFocusBoundary).toBe(false);
+    if (kind === 'empty snapshot') expect(settled.html).toContain('No assigned regular-season fixtures');
+    else if (kind === 'request error') expect(settled.html).toContain('Retry');
+    else expect(settled.tree).toBeNull();
+  },
+);
