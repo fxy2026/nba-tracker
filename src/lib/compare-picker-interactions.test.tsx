@@ -66,7 +66,8 @@ import CompareClient, { type PlayerData } from '@/app/compare/CompareClient';
 
 type BoxProps = {
   player: PlayerData | null; query: string; results: PlayerData[]; placeholder: string;
-  isZh: boolean; compact?: boolean; searchPhase?: string; onRetry?: () => void; onPick: (p: PlayerData) => void;
+  isZh: boolean; compact?: boolean; searchPhase?: string; onRetry?: () => void;
+  linkPhase?: string; linkSlot?: number; onLinkRetry?: () => void; onPick: (p: PlayerData) => void;
   onQuery: (q: string) => void; onClear?: () => void;
 };
 type Element = ReactElement<Record<string, unknown>>;
@@ -312,4 +313,67 @@ it("positions the results from the input grid row instead of the draft status sp
   const list = nodes(tree).find(n => n.props.role === "listbox");
   expect(list?.props.style).toMatchObject({ gridRow: "1 / 2", gridColumn: "1 / 2" });
   expect(nodes(tree).some(n => Object.hasOwn(n.props, "data-compare-draft-feedback"))).toBe(true);
+});
+
+it.each(["zh", "en"])("labels the link-only retry without exposing an identifier in %s", locale => {
+  const onLinkRetry = vi.fn();
+  update({ results: [], query: "", linkPhase: "error", linkSlot: 3, onLinkRetry, isZh: locale === "zh" });
+  const retry = nodes(tree).find(n => n.type === "button" && n.props["aria-label"] ===
+    (locale === "zh" ? "重试载入第 3 位球员" : "Retry loading player 3"));
+  expect(retry?.props.className).toContain("min-h-11");
+  key("Enter", { nativeEvent: { isComposing: true } });
+  expect(onLinkRetry).not.toHaveBeenCalled();
+  key("Enter");
+  expect(onLinkRetry).toHaveBeenCalledOnce();
+  expect(focus).toHaveBeenCalled();
+  expect(props.onPick).not.toHaveBeenCalled();
+  update({ linkPhase: "loading" });
+  key("Enter");
+  expect(onLinkRetry).toHaveBeenCalledOnce();
+});
+
+it("retains a live description node across link lookup and leaves the same editable input in place", () => {
+  const onLinkRetry = vi.fn();
+  const status = () => nodes(tree).find(n => n.props.role === "status" && String(n.props.id).endsWith("-link-status"));
+  const slot = () => input().props.id ?? input().props["aria-label"];
+  update({ results: [], query: "", linkPhase: "loading", linkSlot: 2, onLinkRetry });
+  const description = input().props["aria-describedby"];
+  const original = slot();
+  expect(status()?.props.id).toBe(description);
+  key("Enter");
+  expect(onLinkRetry).not.toHaveBeenCalled();
+
+  update({ linkPhase: "error" });
+  expect(status()?.props.id).toBe(description);
+  expect(status()?.props.children).toContain("Player 2");
+  expect(slot()).toBe(original);
+  key("Enter");
+  expect(onLinkRetry).toHaveBeenCalledOnce();
+
+  update({ linkPhase: "idle", player: curry });
+  expect(status()?.props.id).toBe(description);
+  expect(status()?.props.children).toBe("");
+  expect(input().props["aria-describedby"]).toBeUndefined();
+  expect(input().props.value).toBe("Stephen Curry");
+  expect(slot()).toBe(original);
+  key("Enter");
+  expect(onLinkRetry).toHaveBeenCalledOnce();
+});
+
+it.each(["zh", "en"])("exposes third-slot retry and explicit removal as distinct actions (%s)", locale => {
+  const onLinkRetry = vi.fn(), onClear = vi.fn();
+  const button = (name: string) => nodes(tree).find(n => n.type === "button" && n.props["aria-label"] === name);
+  const retryName = locale === "zh" ? "重试载入第 3 位球员" : "Retry loading player 3";
+  const removeName = locale === "zh" ? "移除第三人" : "Remove third player";
+  update({ results: [], compact: true, query: "", linkPhase: "error", linkSlot: 3, onLinkRetry, onClear, isZh: locale === "zh" });
+  expect(button(removeName)).toBeUndefined();
+  call(button(retryName)!, "onClick");
+  expect(onLinkRetry).toHaveBeenCalledOnce();
+  expect(onClear).not.toHaveBeenCalled();
+  update({ linkPhase: "idle", player: curry });
+  expect(button(retryName)).toBeUndefined();
+  expect(input().props.value).toBe("Stephen Curry");
+  call(button(removeName)!, "onClick");
+  expect(onClear).toHaveBeenCalledOnce();
+  expect(onLinkRetry).toHaveBeenCalledOnce();
 });

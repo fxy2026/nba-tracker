@@ -69,6 +69,7 @@ export interface PlayerData {
 
 type PlayerSlots = [PlayerData | null, PlayerData | null, PlayerData | null];
 type PlayerIds = [string | null, string | null, string | null];
+type LinkPhase = "idle" | "loading" | "error";
 type PlayerLookup = { controller: AbortController; promise: Promise<PlayerData | null> };
 const comparisonPlayerId = (player: PlayerData) => player.iconicId ?? String(player.personId);
 const matchesComparisonPlayerId = (player: PlayerData, id: string) => {
@@ -520,7 +521,7 @@ function useDebouncedSearch(query: string, setResults: (r: PlayerData[]) => void
 // Search input + results dropdown shared by all three player slots.
 // `compact` is the deliberate smaller styling for the optional 3rd slot;
 // `onClear` renders the inline Remove button (3rd slot only).
-function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, onQuery, onPick, onClear, searchPhase = "idle", onRetry }: {
+function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, onQuery, onPick, onClear, searchPhase = "idle", onRetry, linkPhase = "idle", linkSlot, onLinkRetry }: {
   player: PlayerData | null;
   query: string;
   results: PlayerData[];
@@ -529,6 +530,9 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
   compact?: boolean;
   searchPhase?: PickerSearchPhase;
   onRetry?: () => void;
+  linkPhase?: LinkPhase;
+  linkSlot?: number;
+  onLinkRetry?: () => void;
   onQuery: (q: string) => void;
   onPick: (p: PlayerData) => void;
   onClear?: () => void;
@@ -546,6 +550,19 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
   const hasDraft = !player && query.length >= 2;
   const displayPhase = hasDraft && !results.length && dismissedQuery !== query ? searchPhase : "idle";
   const retryVisible = displayPhase === "error" && !!onRetry;
+  const linked = !player && !query && linkPhase !== "idle";
+  const linkFailed = linked && linkPhase === "error" && !!onLinkRetry;
+  // Leave the right side of the third slot for its separate Remove action.
+  // A repeat tap as a link resolves should never land on that action.
+  const retryOnLeft = !!onClear;
+  const linkNotice = !linked ? "" : isZh
+    ? (linkFailed ? `第 ${linkSlot} 位球员暂未载入。` : `正在载入第 ${linkSlot} 位球员…`)
+    : (linkFailed ? `Player ${linkSlot} has not loaded yet.` : `Loading player ${linkSlot}…`);
+  function retryLink() {
+    if (!linkFailed) return;
+    inputRef.current?.focus({ preventScroll: true });
+    onLinkRetry?.();
+  }
   const messages = {
     loading: isZh ? "正在搜索球员…" : "Searching for players…",
     empty: isZh ? "没有匹配的球员，请尝试其他姓名。" : "No players found. Try another name.",
@@ -592,7 +609,7 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
         role="combobox"
         aria-label={placeholder}
         aria-autocomplete="list"
-        aria-describedby={notice ? `${listId}-status` : undefined}
+        aria-describedby={notice ? `${listId}-status` : linkNotice ? `${listId}-link-status` : undefined}
         aria-expanded={isOpen}
         aria-controls={isOpen ? listId : undefined}
         aria-activedescendant={activeIndex >= 0 ? optionId(activeIndex) : undefined}
@@ -625,12 +642,15 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
           } else if (event.key === "Enter" && retryVisible && !event.repeat) {
             event.preventDefault();
             retrySearch();
+          } else if (event.key === "Enter" && linkFailed && !event.repeat) {
+            event.preventDefault();
+            retryLink();
           }
         }}
-        placeholder={placeholder}
+        placeholder={linkNotice ? undefined : placeholder}
         className={compact
-          ? "w-full glass-tile px-4 py-2.5 text-sm text-text-primary placeholder:text-text-secondary/70 focus:outline-none focus:border-accent"
-          : "w-full glass-tile px-4 py-3 text-text-primary placeholder:text-text-secondary focus:outline-none focus:border-accent"}
+          ? `w-full min-h-11 glass-tile px-4 py-2.5 text-sm text-text-primary placeholder:text-text-secondary/70 focus:outline-none focus:border-accent ${player && onClear ? "pr-24" : ""}`
+          : "w-full min-h-11 glass-tile px-4 py-3 text-text-primary placeholder:text-text-secondary focus:outline-none focus:border-accent"}
       />
       {/* A pointer may leave this picker before the browser dispatches its
           click. Keep space stable throughout the draft, even when dismissed. */}
@@ -654,11 +674,24 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
           </button>}
         </div>
       </div>}
+      {/* Link status occupies the input row, not a new row. A lookup
+          completing between touchstart and touchend must not move other slots. */}
+      <p id={`${listId}-link-status`} role="status"
+        className={`pointer-events-none absolute inset-y-0 ${linkFailed ? (retryOnLeft ? "left-16 right-4" : "left-4 right-20") : "left-4 right-4"} flex items-center text-sm text-text-secondary`}
+        style={{ gridArea: "1 / 1 / 2 / 2" }}>
+        {linkNotice}
+      </p>
+      {linkFailed && <button type="button" onClick={retryLink}
+        aria-label={isZh ? `重试载入第 ${linkSlot} 位球员` : `Retry loading player ${linkSlot}`}
+        className={`absolute ${retryOnLeft ? "left-1" : "right-1"} top-1/2 min-h-11 min-w-11 -translate-y-1/2 rounded-lg px-2 text-sm font-semibold text-accent underline underline-offset-4`}
+        style={{ gridArea: "1 / 1 / 2 / 2" }}>
+        {isZh ? "重试" : "Retry"}
+      </button>}
       {player && onClear && (
         <button
           onClick={onClear}
           aria-label={isZh ? "移除第三人" : "Remove third player"}
-          className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] font-mono uppercase tracking-[0.15em] text-text-secondary hover:text-accent px-2 py-1 cursor-pointer"
+          className="absolute right-2 top-1/2 -translate-y-1/2 min-h-11 min-w-11 text-[10px] font-mono uppercase tracking-[0.15em] text-text-secondary hover:text-accent px-2 py-1 cursor-pointer"
         >
           {isZh ? "移除" : "Remove"}
         </button>
@@ -713,6 +746,7 @@ export default function ComparePage() {
   // compact 3-column tile grid for headline numbers + accolades + pick.
   const [player3, setPlayer3] = useState<PlayerData | null>(null);
   const [query3, setQuery3] = useState("");
+  const [editingLinkedThird, setEditingLinkedThird] = useState(false);
   const [results3, setResults3] = useState<PlayerData[]>([]);
   // Toggle the radar chart between regular-season per-game and playoff
   // per-game (only when both selected players carry playoff stats).
@@ -724,6 +758,9 @@ export default function ComparePage() {
   const incomingQuery = searchParams.toString();
   const selectedRef = useRef<PlayerSlots>([player1, player2, player3]);
   const requestedIdsRef = useRef<PlayerIds>([null, null, null]);
+  const [linkSlots, setLinkSlots] = useState<{ ids: PlayerIds; failed: ReadonlySet<string> }>(
+    { ids: [null, null, null], failed: new Set() },
+  );
   const knownPlayersRef = useRef(new Map<string, PlayerData>());
   const lookupsRef = useRef(new Map<string, PlayerLookup>());
   const attemptedIdsRef = useRef(new Set<string>());
@@ -774,9 +811,9 @@ export default function ComparePage() {
           const res = await fetch(`/api/search?id=${encodeURIComponent(id)}&context=1`, { signal: controller.signal });
           if (!res.ok || controller.signal.aborted) return null;
           const json = await res.json();
-          if (controller.signal.aborted || !json.data || !matchesComparisonPlayerId(json.data, id)) return null;
+          if (controller.signal.aborted || !isPickerRow(json?.data) || !matchesComparisonPlayerId(json.data, id)) return null;
           knownPlayersRef.current.set(id, json.data);
-          return json.data as PlayerData;
+          return json.data;
         } catch { return null; }
         finally {
           if (lookupsRef.current.get(id) === lookup) lookupsRef.current.delete(id);
@@ -785,11 +822,24 @@ export default function ComparePage() {
       lookupsRef.current.set(id, lookup);
       return lookup.promise;
     };
-    void Promise.all([resolve(lookupIds[0]), resolve(lookupIds[1]), resolve(lookupIds[2])]).then((players) => {
-      if (generation !== generationRef.current) return;
+    const jobs = lookupIds.map(resolve);
+    const failed = new Set(lookupIds.filter((id): id is string =>
+      !!id && attemptedIdsRef.current.has(id) && !lookupsRef.current.has(id) && !knownPlayersRef.current.has(id)));
+    setLinkSlots({ ids, failed });
+    jobs.forEach((job, index) => void job.then(player => {
+      if (generation !== generationRef.current || !ids[index]) return;
       if (comparisonQuery(ids) !== comparisonQuery(comparisonIds(window.location.search))) return;
-      applyPlayers(players);
-    });
+      if (player) {
+        if (selectedRef.current[index] === player) return;
+        const next: PlayerSlots = [...selectedRef.current];
+        next[index] = player;
+        applyPlayers(next);
+      } else {
+        const id = lookupIds[index];
+        if (id) setLinkSlots(previous => previous.ids === ids && !previous.failed.has(id)
+          ? { ids, failed: new Set([...previous.failed, id]) } : previous);
+      }
+    }));
   }, [applyPlayers]);
 
   // Incoming navigation owns the slots. Only explicit edits write history;
@@ -806,7 +856,7 @@ export default function ComparePage() {
     const ids = comparisonIds(incomingQuery);
     const available: PlayerSlots = ids.map(id => id ? knownPlayersRef.current.get(canonicalIconicSeasonId(id)) ?? null : null) as PlayerSlots;
     // A new URL replaces the old comparison and its autocomplete drafts.
-    setQuery1(""); setQuery2(""); setQuery3("");
+    setQuery1(""); setQuery2(""); setQuery3(""); setEditingLinkedThird(false);
     setResults1([]); setResults2([]); setResults3([]);
     resolvePlayers(ids, available);
   }, [incomingQuery, resolvePlayers]);
@@ -839,6 +889,20 @@ export default function ComparePage() {
     ids[slot] = player ? comparisonPlayerId(player) : null;
     commitPlayers(players, ids);
   };
+
+  function linkPhase(slot: 0 | 1 | 2, selected: PlayerData | null): LinkPhase {
+    const id = linkSlots.ids[slot];
+    return !id || selected ? "idle" : linkSlots.failed.has(canonicalIconicSeasonId(id)) ? "error" : "loading";
+  }
+  function retryLinkedSlot(slot: 0 | 1 | 2) {
+    const ids = requestedIdsRef.current, rawId = ids[slot];
+    if (!rawId || rawId !== linkSlots.ids[slot] || selectedRef.current[slot] ||
+        comparisonQuery(ids) !== comparisonQuery(comparisonIds(window.location.search))) return;
+    const id = canonicalIconicSeasonId(rawId);
+    if (!linkSlots.failed.has(id) || lookupsRef.current.has(id) || knownPlayersRef.current.has(id)) return;
+    attemptedIdsRef.current.delete(id);
+    resolvePlayers(ids, selectedRef.current);
+  }
 
   // Restore the user's previous pick for this exact pair, if any. Setting
   // back to null is fine here — React 19's "setState in effect" rule is a
@@ -898,7 +962,7 @@ export default function ComparePage() {
 
   const search1 = useDebouncedSearch(query1, setResults1);
   const search2 = useDebouncedSearch(query2, setResults2);
-  const thirdAvailable = !!(player1 || player2);
+  const thirdAvailable = !!(player1 || player2 || linkSlots.ids[2] || (editingLinkedThird && query3));
   // A hidden name draft is not part of the URL identity contract. Clear it
   // so remounting slot three cannot reopen a stale query or retry.
   if (!thirdAvailable && (query3 || results3.length)) {
@@ -941,6 +1005,9 @@ export default function ComparePage() {
             results={results1}
             searchPhase={search1.phase}
             onRetry={search1.retry}
+            linkSlot={1}
+            linkPhase={linkPhase(0, player1)}
+            onLinkRetry={() => retryLinkedSlot(0)}
             placeholder={t.comparePage.searchPlayer1}
             isZh={isZh}
             onQuery={(q) => { setQuery1(q); setResults1([]); selectPlayer(0, null); }}
@@ -977,6 +1044,9 @@ export default function ComparePage() {
             results={results2}
             searchPhase={search2.phase}
             onRetry={search2.retry}
+            linkSlot={2}
+            linkPhase={linkPhase(1, player2)}
+            onLinkRetry={() => retryLinkedSlot(1)}
             placeholder={t.comparePage.searchPlayer2}
             isZh={isZh}
             onQuery={(q) => { setQuery2(q); setResults2([]); selectPlayer(1, null); }}
@@ -988,7 +1058,7 @@ export default function ComparePage() {
       {/* Optional 3rd slot — only surfaced once the user has at least one
           of the first two picked. Adding a 3rd switches the comparison
           view into a compact 3-column tile layout. */}
-      {(player1 || player2) && (
+      {thirdAvailable && (
         <div className="mb-6 -mt-2">
           <div className="relative max-w-md">
             <PlayerSearchBox
@@ -997,12 +1067,23 @@ export default function ComparePage() {
               results={results3}
               searchPhase={search3.phase}
               onRetry={search3.retry}
+              linkSlot={3}
+              linkPhase={linkPhase(2, player3)}
+              onLinkRetry={() => retryLinkedSlot(2)}
               placeholder={isZh ? "（可选）加入第 3 个球员对比" : "(optional) add a 3rd player"}
               isZh={isZh}
               compact
-              onQuery={(q) => { setQuery3(q); setResults3([]); selectPlayer(2, null); }}
-              onPick={(p) => { selectPlayer(2, p); setResults3([]); setQuery3(""); }}
-              onClear={() => { selectPlayer(2, null); setQuery3(""); setResults3([]); }}
+              onQuery={(q) => {
+                // Editing a linked third ID removes it from the URL; keep that
+                // particular draft visible, even without a first or second player.
+                const wasLinked = !!requestedIdsRef.current[2];
+                setEditingLinkedThird(previous => !!q && (previous || wasLinked));
+                setQuery3(q);
+                setResults3([]);
+                selectPlayer(2, null);
+              }}
+              onPick={(p) => { selectPlayer(2, p); setResults3([]); setQuery3(""); setEditingLinkedThird(false); }}
+              onClear={() => { selectPlayer(2, null); setQuery3(""); setResults3([]); setEditingLinkedThird(false); }}
             />
           </div>
         </div>
@@ -1030,7 +1111,7 @@ export default function ComparePage() {
                 if (query1 !== preset.q1) setResults1([]);
                 if (query2 !== preset.q2) setResults2([]);
                 setQuery1(preset.q1); setQuery2(preset.q2);
-                commitPlayers([null, null, null], [null, null, null]); setQuery3(""); setResults3([]);
+                commitPlayers([null, null, null], [null, null, null]); setQuery3(""); setResults3([]); setEditingLinkedThird(false);
               }}
               className="px-3 py-1.5 glass-tile text-xs text-text-secondary hover:text-accent transition-colors cursor-pointer"
             >

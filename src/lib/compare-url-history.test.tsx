@@ -68,6 +68,7 @@ vi.mock('@/components/ToastProvider', () => ({ useToast: () => ({ toast: runtime
 import CompareClient, { ThreeWayCompare, type PlayerData } from '@/app/compare/CompareClient';
 
 type BoxProps = {
+  linkPhase?: string; onLinkRetry?: () => void;
   searchPhase?: string; onRetry?: () => void;
   player: PlayerData | null; query: string; results: PlayerData[]; compact?: boolean;
   onPick: (p: PlayerData) => void; onQuery: (q: string) => void; onClear?: () => void;
@@ -776,4 +777,80 @@ it("does not extend the nullable contract to unsupported identity or display fie
   fetcher.mockResolvedValue({ ok: true, json: async () => ({ data: [curry, { ...jordan, position: null }] }) });
   mount(); await settle(); type(0, "Curry"); await vi.advanceTimersByTimeAsync(300); await settle();
   expect(boxes()[0]).toMatchObject({ searchPhase: "error", results: [], query: "Curry" });
+});
+
+it("shows partial share-link recovery and retries only the missing slot without touching the URL", async () => {
+  const slow = deferred<ReturnType<typeof response>>();
+  let curryCalls = 0;
+  fetcher.mockImplementation((url: string) => {
+    if (url.includes("id=201939")) return ++curryCalls === 1 ? slow.promise : Promise.resolve(response(curry));
+    return Promise.resolve(response(jordan));
+  });
+  mount("p1=201939&p2=893-1995"); await settle();
+  expect(boxes().map(b => b.linkPhase)).toEqual(["loading", "idle", "idle"]);
+  slow.resolve(response(null)); await settle();
+  expect(boxes().map(b => b.linkPhase)).toEqual(["error", "idle", "idle"]);
+  const retry = boxes()[0].onLinkRetry!;
+  retry(); retry(); flush(); await settle();
+  expect(curryCalls).toBe(2);
+  expect(fetcher.mock.calls.filter(([url]) => url.includes("id=893-1995"))).toHaveLength(1);
+  expect(boxes()[0].player).toEqual(curry);
+  expect(actualURL.search).toBe("?p1=201939&p2=893-1995");
+  expect(replace).not.toHaveBeenCalled();
+});
+
+it("shows a link-only third slot and coalesces its missing ID with a duplicate slot", async () => {
+  fetcher.mockResolvedValue(response(null));
+  mount("p3=201939"); await settle();
+  expect(boxes()).toHaveLength(3);
+  expect(boxes()[2].linkPhase).toBe("error");
+  navigate("p1=201939&p3=201939"); await settle();
+  fetcher.mockResolvedValue(response(curry));
+  const before = fetcher.mock.calls.length;
+  boxes()[2].onLinkRetry!(); boxes()[0].onLinkRetry!(); flush(); await settle();
+  expect(fetcher).toHaveBeenCalledTimes(before + 1);
+  expect(boxes()[0].player).toEqual(curry);
+  expect(boxes()[2].player).toEqual(curry);
+  expect(actualURL.search).toBe("?p1=201939&p3=201939");
+});
+
+it.each(["pending", "loaded", "failed"] as const)("keeps editing a lone linked third slot after its lookup is %s", async state => {
+  const old = deferred<ReturnType<typeof response>>();
+  fetcher.mockImplementation((url: string) => {
+    if (url.includes("id=")) return state === "pending" ? old.promise : Promise.resolve(response(state === "loaded" ? curry : null));
+    return Promise.resolve({ ok: true, json: async () => ({ data: [jordan] }) });
+  });
+  mount("p3=201939"); await settle();
+  expect(boxes()).toHaveLength(3);
+  const original = fetcher.mock.calls.find(([url]) => url.includes("id=201939"))![1].signal as AbortSignal;
+  type(2, "J");
+  expect(boxes()).toHaveLength(3);
+  expect(boxes()[2]).toMatchObject({ query: "J", player: null, linkPhase: "idle" });
+  if (state === "pending") {
+    expect(original.aborted).toBe(true);
+    old.resolve(response(curry)); await settle();
+    expect(boxes()[2]).toMatchObject({ query: "J", player: null });
+  }
+  type(2, "Jordan");
+  await vi.advanceTimersByTimeAsync(300); await settle();
+  expect(boxes()[2].results).toEqual([jordan]);
+  expect(actualURL.search).toBe("");
+  pick(2, jordan); await settle();
+  expect(boxes()[2].player).toBe(jordan);
+  expect(actualURL.search).toBe("?p3=893-1995");
+
+  type(2, "J"); type(2, "");
+  expect(boxes()).toHaveLength(2);
+  expect(actualURL.search).toBe("");
+});
+
+it("ends the linked-third draft exception on navigation and preset", async () => {
+  fetcher.mockResolvedValue(response(null));
+  mount("p3=201939"); await settle(); type(2, "D");
+  expect(boxes()[2].query).toBe("D");
+  navigate("p1=201939"); await settle();
+  expect(boxes()).toHaveLength(2);
+  navigate("p3=201939"); await settle(); type(2, "D");
+  preset("LeBron vs Curry"); await settle();
+  expect(boxes()).toHaveLength(2);
 });
