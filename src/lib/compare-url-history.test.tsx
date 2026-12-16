@@ -68,6 +68,7 @@ vi.mock('@/components/ToastProvider', () => ({ useToast: () => ({ toast: runtime
 import CompareClient, { ThreeWayCompare, type PlayerData } from '@/app/compare/CompareClient';
 
 type BoxProps = {
+  searchPhase?: string; onRetry?: () => void;
   player: PlayerData | null; query: string; results: PlayerData[]; compact?: boolean;
   onPick: (p: PlayerData) => void; onQuery: (q: string) => void; onClear?: () => void;
 };
@@ -695,4 +696,84 @@ describe('Compare pending lookup and effect cleanup', () => {
     expect(boxes()[slot].query).toBe('');
     expect(new URLSearchParams(actualURL.search).get(`p${slot + 1}`)).toBe('800011');
   });
+});
+
+it("retries one failed name query and distinguishes a successful empty response", async () => {
+  fetcher.mockResolvedValueOnce({ ok: false }).mockResolvedValueOnce({ ok: true, json: async () => ({ data: [] }) });
+  mount(); await settle(); type(0, "Curry");
+  expect(boxes()[0].searchPhase).toBe("loading");
+  await vi.advanceTimersByTimeAsync(299);
+  expect(fetcher).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1); await settle();
+  expect(boxes()[0].searchPhase).toBe("error");
+  expect(boxes()[1].searchPhase).toBe("idle");
+  const retry = boxes()[0].onRetry!;
+  retry(); retry(); flush();
+  await vi.advanceTimersByTimeAsync(300); await settle();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(boxes()[0].searchPhase).toBe("empty");
+  expect(boxes()[0].query).toBe("Curry");
+  expect(boxes()[0].player).toBeNull();
+});
+
+it("does not reuse an earlier error when the same name is entered again after a different draft", async () => {
+  fetcher.mockResolvedValueOnce({ ok: false }).mockResolvedValueOnce({ ok: true, json: async () => ({ data: [curry] }) });
+  mount(); await settle(); type(0, "Curry");
+  await vi.advanceTimersByTimeAsync(300); await settle();
+  expect(boxes()[0].searchPhase).toBe("error");
+  type(0, "Jordan"); type(0, "Curry");
+  expect(boxes()[0].searchPhase).toBe("loading");
+  await vi.advanceTimersByTimeAsync(300); await settle();
+  expect(boxes()[0].results).toEqual([curry]);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it("aborts and forgets the third name draft while its slot is hidden", async () => {
+  const late = deferred<{ data: PlayerData[] }>();
+  fetcher.mockImplementation((url: string) => Promise.resolve({ ok: true, json: () =>
+    url.includes("Durant") ? late.promise : Promise.resolve({ data: [jordan] }) }));
+  mount(); await settle(); pick(0, curry); await settle();
+  type(2, "Durant"); await vi.advanceTimersByTimeAsync(300); await settle();
+  const oldSignal = fetcher.mock.calls.find(([url]) => url.includes("Durant"))?.[1].signal as AbortSignal;
+  expect(oldSignal.aborted).toBe(false);
+  type(0, "Jordan"); await settle();
+  expect(boxes()).toHaveLength(2);
+  expect(oldSignal.aborted).toBe(true);
+  late.resolve({ data: [curry] }); await settle();
+  await vi.advanceTimersByTimeAsync(300); await settle();
+  pick(0, jordan); await settle();
+  expect(boxes()[2]).toMatchObject({ query: "", results: [], searchPhase: "idle" });
+  await vi.advanceTimersByTimeAsync(300); await settle();
+  expect(fetcher.mock.calls.filter(([url]) => url.includes("Durant"))).toHaveLength(1);
+});
+
+it.each([null, { ...curry, teamAbbr: {} }, { ...currySeason, season: "2016-17" }])(
+  "rejects the whole malformed autocomplete response rather than partially rendering it", async invalid => {
+    fetcher.mockResolvedValue({ ok: true, json: async () => ({ data: [curry, invalid] }) });
+    mount(); await settle(); type(0, "Curry"); await vi.advanceTimersByTimeAsync(300); await settle();
+    expect(boxes()[0]).toMatchObject({ searchPhase: "error", results: [], query: "Curry", player: null });
+  },
+);
+
+it("accepts a mononym, real zero and a matching iconic season with optional fields absent", async () => {
+  const one = { ...curry, lastName: "", pts: 0, ast: null, styles: undefined, indexProvenance: undefined };
+  fetcher.mockResolvedValue({ ok: true, json: async () => ({ data: [one, currySeason] }) });
+  mount(); await settle(); type(0, "Curry"); await vi.advanceTimersByTimeAsync(300); await settle();
+  expect(boxes()[0]).toMatchObject({ searchPhase: "ready", results: [one, currySeason] });
+});
+
+it("keeps mixed indexed results with unknown team and jersey fields selectable", async () => {
+  const unknownTeam = { ...curry, teamAbbr: null, teamName: null, teamCity: null, jersey: null };
+  fetcher.mockResolvedValue({ ok: true, json: async () => ({ data: [jordan, unknownTeam] }) });
+  mount(); await settle(); type(0, "Curry"); await vi.advanceTimersByTimeAsync(300); await settle();
+  expect(boxes()[0]).toMatchObject({ searchPhase: "ready", results: [jordan, unknownTeam] });
+  pick(0, boxes()[0].results[1]); await settle();
+  expect(boxes()[0].player).toEqual(unknownTeam);
+  expect(actualURL.search).toBe("?p1=201939");
+});
+
+it("does not extend the nullable contract to unsupported identity or display fields", async () => {
+  fetcher.mockResolvedValue({ ok: true, json: async () => ({ data: [curry, { ...jordan, position: null }] }) });
+  mount(); await settle(); type(0, "Curry"); await vi.advanceTimersByTimeAsync(300); await settle();
+  expect(boxes()[0]).toMatchObject({ searchPhase: "error", results: [], query: "Curry" });
 });
