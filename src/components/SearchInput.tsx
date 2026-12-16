@@ -104,6 +104,21 @@ function isCompositionKey(event: KeyboardEvent<HTMLElement>) {
   return Boolean(event.nativeEvent?.isComposing || event.keyCode === 229 || event.nativeEvent?.keyCode === 229);
 }
 
+const anonymousDraftKey = Symbol("anonymous draft key signal");
+
+type DraftImeKeys = Map<string | typeof anonymousDraftKey, number>;
+
+function clearDraftKeySignals(keys: DraftImeKeys, unwatch: (() => void) | null, setPending?: (pending: boolean) => void) {
+  keys.clear();
+  unwatch?.();
+  setPending?.(false);
+}
+
+function draftKeyIdentity(event: { code?: string; key?: string }) {
+  if (event.code && event.code !== "Unidentified") return `code:${event.code}`;
+  return event.key && event.key !== "Unidentified" ? `key:${event.key}` : null;
+}
+
 const DIRECT_EDITS = new Set([
   "insertText", "insertFromPaste", "insertFromDrop", "deleteByCut", "deleteByDrag",
   "deleteContentBackward", "deleteContentForward", "deleteWordBackward", "deleteWordForward",
@@ -151,6 +166,10 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
   const [popupPosition, setPopupPosition] = useState<SelectPopupPosition | null>(null);
   const [heldErrorPress, setHeldErrorPress] = useState<ErrorPressKind | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
+  const [draftFieldFocused, setDraftFieldFocused] = useState(false);
+  const [draftKeyBlocked, setDraftKeyBlocked] = useState(false);
+  const [draftKeySignalPending, setDraftKeySignalPending] = useState(false);
+  const [draftConfirmed, setDraftConfirmed] = useState(false);
   const [slowHeaders, setSlowHeaders] = useState(false);
   const id = useId();
   const listId = `${id}-players`;
@@ -171,6 +190,11 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
   const composing = useRef(false);
   const imeEnter = useRef(false);
   const uncertainCompositionEnd = useRef(false);
+  // Only presentation: a Process/229 signal can race before compositionstart.
+  // Zero means released but still composing; anonymous positive counts are
+  // outstanding signals, not inferred identities.
+  const draftImeKeys = useRef<DraftImeKeys>(new Map());
+  const unwatchDraftImeKeys = useRef<(() => void) | null>(null);
   const retryInProgress = useRef(false);
   // Dismissing while a request is pending must not let its result reopen the menu.
   const allowOpen = useRef(Boolean(initialQuery));
@@ -178,6 +202,9 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
   const hasDraft = draft !== null;
   const inputValue = draft ?? query;
   const validQuery = canSearchPlayers(query);
+  const draftHint = isZh ? "还没搜索。按回车或点放大镜。" : "Not searched yet. Press Enter or tap the search icon.";
+  const keepDraftHintSpace = !draftConfirmed && hasDraft && canSearchPlayers(draft);
+  const showDraftHint = keepDraftHintSpace && focused && draftFieldFocused && !draftKeyBlocked && !draftKeySignalPending;
   const resultMenu = !hasDraft && showDropdown && validQuery;
   const helpMenu = !hasDraft && focused && !showDropdown && !validQuery;
   const showErrorPanel = resultMenu && (error || heldErrorPress !== null);
@@ -187,6 +214,7 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
   const popupOpen = (resultMenu && !showErrorPanel) || helpMenu;
 
   useLayoutEffect(() => {
+    const imeKeys = draftImeKeys.current;
     const existing: SearchComposition = { composing: false, imeEnter: false, uncertainEnd: false };
     formRef.current?.dispatchEvent(new CustomEvent(SEARCH_ATTACH_EVENT, { detail: existing }));
     if (existing.composing || existing.imeEnter || existing.uncertainEnd) {
@@ -203,12 +231,14 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
       heldDraft.current = true;
       allowOpen.current = false;
       setDraft(value.slice(0, 100));
+      setDraftKeyBlocked(composing.current || imeEnter.current);
     }
     preserveUnobservedInput();
     finishAttachment.current = preserveUnobservedInput;
     return () => {
       finishAttachment.current = null;
       attachmentComplete.current = false;
+      clearDraftKeySignals(imeKeys, unwatchDraftImeKeys.current);
     };
   }, []);
 
@@ -216,7 +246,10 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
     finishAttachment.current?.();
     finishAttachment.current = null;
     const field = inputRef.current;
-    if (!attachmentComplete.current && field && document.activeElement === field) setFocused(true);
+    if (!attachmentComplete.current && field && document.activeElement === field) {
+      setFocused(true);
+      setDraftFieldFocused(true);
+    }
     attachmentComplete.current = true;
     // An unchanged URL is not a navigation. Resetting here on mount can
     // overwrite a native edit that React has already accepted.
@@ -235,6 +268,9 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
     allowOpen.current = Boolean(initialQuery);
     setQuery(initialQuery);
     setDraft(null);
+    setDraftConfirmed(false);
+    setDraftKeyBlocked(false);
+    clearDraftKeySignals(draftImeKeys.current, unwatchDraftImeKeys.current, setDraftKeySignalPending);
     setResults([]);
     setSelectedIndex(-1);
     setShowDropdown(false);
@@ -252,6 +288,8 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
     const value = next.slice(0, 100);
     knownFieldValue.current = next;
     setDraft(hold ? value : null);
+    setDraftConfirmed(false);
+    if (!hold) clearDraftKeySignals(draftImeKeys.current, unwatchDraftImeKeys.current, setDraftKeySignalPending);
     if (!hold) setQuery(value);
     setResults([]);
     setSelectedIndex(-1);
@@ -297,7 +335,44 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
       composing.current = false;
       uncertainCompositionEnd.current = false;
     }
+    if (native?.isTrusted) setDraftKeyBlocked(composing.current || imeEnter.current);
     changeQuery(event.target.value, composing.current || imeEnter.current || native?.isComposing || !directEdit);
+  }
+  function refreshDraftKeySignals() {
+    const pending = draftImeKeys.current.size > 0;
+    setDraftKeySignalPending(pending);
+    if (!pending) unwatchDraftImeKeys.current?.();
+  }
+  function observeDraftImeKey(event: KeyboardEvent<HTMLInputElement>) {
+    if (!heldDraft.current || !event.nativeEvent?.isTrusted || isEnterKey(event) ||
+        (!isCompositionKey(event) && event.key !== "Process")) return;
+    const id = draftKeyIdentity(event) ?? anonymousDraftKey;
+    const count = draftImeKeys.current.get(id) ?? 0;
+    draftImeKeys.current.set(id, id === anonymousDraftKey && !event.repeat ? count + 1 : Math.max(1, count));
+    setDraftKeySignalPending(true);
+    if (unwatchDraftImeKeys.current) return;
+
+    // A matching trusted keyup may land on a neighboring control after blur.
+    // Listen only while a signal is outstanding; never intercept another key.
+    function keyup(released: globalThis.KeyboardEvent) {
+      if (!released.isTrusted) return;
+      // A nameless signal can only be released by another anonymous
+      // composing-key event, never by an unrelated or merely nameless keyup.
+      const identity = draftKeyIdentity(released) ??
+        (released.keyCode === 229 || released.isComposing ? anonymousDraftKey : null);
+      if (!identity) return;
+      const count = draftImeKeys.current.get(identity);
+      if (count === undefined || (identity === anonymousDraftKey && count === 0)) return;
+      if (count > 1) draftImeKeys.current.set(identity, count - 1);
+      else if (released.isComposing) draftImeKeys.current.set(identity, 0);
+      else draftImeKeys.current.delete(identity);
+      refreshDraftKeySignals();
+    }
+    document.addEventListener("keyup", keyup, true);
+    unwatchDraftImeKeys.current = () => {
+      document.removeEventListener("keyup", keyup, true);
+      unwatchDraftImeKeys.current = null;
+    };
   }
   function finishComposition(event: CompositionEvent<HTMLInputElement>) {
     if (!event.nativeEvent.isTrusted) {
@@ -306,6 +381,11 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
     }
     composing.current = false;
     uncertainCompositionEnd.current = false;
+    setDraftKeyBlocked(imeEnter.current);
+    for (const [id, pressed] of draftImeKeys.current) {
+      if (!pressed) draftImeKeys.current.delete(id);
+    }
+    refreshDraftKeySignals();
     if (heldDraft.current && document.activeElement === event.currentTarget && event.data) {
       // Committing an IME choice is not another search confirmation while
       // the same composing Enter is still held.
@@ -495,6 +575,8 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
     const value = inputRef.current?.value ?? inputValue;
     const submitted = value.slice(0, 100).trim();
     if (!canSearchPlayers(submitted)) return;
+    setDraftConfirmed(true);
+    clearDraftKeySignals(draftImeKeys.current, unwatchDraftImeKeys.current, setDraftKeySignalPending);
     if (variant === "page" && submitted === initialQuery) {
       // Next does not commit a new prop for the same URL. Confirm this draft
       // here, without navigation or rewriting the input and its selection.
@@ -520,6 +602,7 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
     if (event.repeat) {
       // Repeats are never a new confirmation, even if composition just ended.
       imeEnter.current = true;
+      if (event.nativeEvent?.isTrusted) setDraftKeyBlocked(true);
       if (!composingKey) event.preventDefault();
       return true;
     }
@@ -529,12 +612,17 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
     }
     // Let the input method handle its first key; only activation is guarded.
     imeEnter.current = composing.current || composingKey;
+    if (event.nativeEvent?.isTrusted) setDraftKeyBlocked(imeEnter.current);
     return false;
   }
   function releaseEnter(event: KeyboardEvent<HTMLElement>) {
-    if (event.nativeEvent?.isTrusted && isEnterKey(event)) imeEnter.current = false;
+    if (event.nativeEvent?.isTrusted && isEnterKey(event)) {
+      imeEnter.current = false;
+      setDraftKeyBlocked(composing.current);
+    }
   }
   function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    observeDraftImeKey(event);
     if (trackEnter(event) || composing.current || isCompositionKey(event)) return;
     if (event.key === "Escape") {
       event.preventDefault();
@@ -679,7 +767,9 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
       <form ref={formRef} action="/search" method="get" role="search" aria-label={isZh ? "球员搜索" : "Player search"}
         onKeyDownCapture={(event) => { if (event.target !== inputRef.current) trackEnter(event); }}
         onKeyUpCapture={(event) => { if (event.target !== inputRef.current) releaseEnter(event); }}
-        onBlurCapture={(event) => { if (event.nativeEvent.isTrusted) imeEnter.current = false; }}
+        onBlurCapture={(event) => {
+          if (event.nativeEvent.isTrusted) { imeEnter.current = false; setDraftKeyBlocked(composing.current); }
+        }}
         onSubmit={(event) => {
         event.preventDefault();
         // requestSubmit() can produce a trusted submit event without a user
@@ -701,6 +791,7 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
                 composing.current = false;
                 uncertainCompositionEnd.current = false;
                 imeEnter.current = false;
+                setDraftKeyBlocked(false);
               }
               submitFromUser();
             }}>
@@ -711,13 +802,19 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
             // Let native input survive hydration and React's event replay. Synchronize only intentional changes.
             defaultValue={initialQuery} maxLength={100} onChange={handleInputChange} onKeyDown={handleKeyDown}
             onCompositionStart={(event) => {
-              if (event.nativeEvent.isTrusted) { composing.current = true; uncertainCompositionEnd.current = false; }
+              if (event.nativeEvent.isTrusted) {
+                composing.current = true;
+                uncertainCompositionEnd.current = false;
+                setDraftKeyBlocked(true);
+              }
             }} onCompositionEnd={finishComposition}
             onKeyUp={releaseEnter}
+            onBlur={() => setDraftFieldFocused(false)}
             onFocus={() => {
               // An early focus can be replayed while the static HTML is still attaching.
               if (!attachmentComplete.current) return;
               setFocused(true);
+              setDraftFieldFocused(true);
               if (adoptUnobservedInput() || !fieldMatchesRenderedQuery()) return;
               allowOpen.current = true;
               if (validQuery) setShowDropdown(true);
@@ -732,8 +829,10 @@ export default function SearchInput({ initialQuery = "", variant = "page", autoF
           {inputValue && <button type="button" aria-label={isZh ? "清空搜索" : "Clear search"} onClick={() => applySearchChoice("")} onKeyDown={handleErrorControlKeyDown} className={styles.clear}><X size={17} aria-hidden="true" /></button>}
         </div>
       </form>
+      {/* Preserve this draft's footprint when blur comes before a neighboring click. */}
+      {keepDraftHintSpace && <p aria-hidden="true" className={styles.draftHint} style={showDraftHint ? undefined : { visibility: "hidden" }}>{draftHint}</p>}
       <span id={`${id}-hint`} className="sr-only">{isZh ? "支持中英文姓名、昵称和 NBA ID。使用上下方向键选择，回车打开，Esc 关闭。" : "Search names, known aliases or NBA IDs. Use arrow keys to choose, Enter to open, Escape to close."}</span>
-      <span className="sr-only" aria-live="polite">{resultMenu && !settledErrorPanel ? status : ""}{showRetry && (isZh ? "。使用 Tab 移至重试，或按回车重试。" : ". Use Tab to reach Try again, or press Enter to retry.")}</span>
+      <span className="sr-only" aria-live="polite">{showDraftHint ? draftHint : ""}{resultMenu && !settledErrorPanel ? status : ""}{showRetry && (isZh ? "。使用 Tab 移至重试，或按回车重试。" : ". Use Tab to reach Try again, or press Enter to retry.")}</span>
       {/* Keep the error action in the field's native tab order, not at the end of the body. */}
       {showErrorPanel && <div ref={errorPanelRef} className={`${styles.hint} ${styles.error}${hiddenErrorSpace ? ` ${styles.errorFootprint}` : ""}`} aria-busy={loading} aria-hidden={hiddenErrorSpace || undefined}>
         <strong>{slowHeaders ? waitingLabel : errorLabel}</strong>

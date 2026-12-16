@@ -31,6 +31,7 @@
 .context { display:block; margin-top:3px; color:var(--text-secondary); font-size:11px; line-height:1.45; overflow-wrap:anywhere; }
 .id { flex:none; margin-left:auto; color:var(--text-secondary); font-size:10px; font-variant-numeric:tabular-nums; white-space:nowrap; }
 .hint { padding:12px 11px; color:var(--text-secondary); font-size:12px; line-height:1.6; }
+.draftHint { margin:8px 0 0; color:var(--text-secondary); font-size:.8125rem; line-height:1.5; overflow-wrap:anywhere; }
 .error { margin-top:6px; border:1px solid var(--border); border-radius:12px; background:var(--bg-card); box-shadow:var(--shadow-elevated); }
 .errorFootprint { visibility:hidden; }
 .errorActions { display:flex; align-items:center; gap:8px; }

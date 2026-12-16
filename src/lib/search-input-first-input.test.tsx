@@ -594,3 +594,294 @@ describe("composition and the native search form handoff", () => {
     expect(harness.push.mock.calls).toEqual([["/search?q=%E5%BA%93li"]]);
   });
 });
+
+describe("feedback for an unconfirmed search draft", () => {
+  const message = "Not searched yet. Press Enter or tap the search icon.";
+  const hint = () => elements(tree).find(node => node.type === "p" && node.props.children === message);
+  const visibleHint = () => Boolean(hint() && (hint()?.props.style as { visibility?: string } | undefined)?.visibility !== "hidden");
+  const live = () => elements(tree).find(node => node.props["aria-live"] === "polite")?.props.children;
+
+  it("explains that a focused retained draft is unsent without echoing it or starting a request", async () => {
+    mount("", "Stephen Curry", "home");
+    expect(visibleHint()).toBe(false);
+    dom.focus(); render();
+    expect(visibleHint()).toBe(true);
+    expect(live()).toContain(message);
+    expect(live()).not.toContain("Stephen Curry");
+    submitForm(true);
+    await waitForSuggestions();
+    expect(visibleHint()).toBe(true);
+    expect(queries()).toEqual([]);
+    expect(harness.push).not.toHaveBeenCalled();
+    expect(store).not.toHaveBeenCalled();
+
+    focusedElement = null;
+    event("onBlur");
+    expect(visibleHint()).toBe(false);
+    expect(hint()).toBeDefined();
+    expect(live()).not.toContain(message);
+    dom.focus(); render();
+    expect(visibleHint()).toBe(true);
+    const submitButton = elements(form()).find(node => node.type === "button" && node.props.type === "submit")!;
+    (submitButton.props.onClick as (event: unknown) => void)({ detail: 1, preventDefault: vi.fn(), nativeEvent: { isTrusted: true } });
+    render();
+    expect(harness.push.mock.calls).toEqual([["/search?q=Stephen%20Curry"]]);
+    expect(visibleHint()).toBe(false);
+    dom.focus(); render();
+    expect(visibleHint()).toBe(false);
+  });
+
+  it("waits for the actual release after an IME confirmation, not a synthetic release or repeat", async () => {
+    handoff = { composing: true, imeEnter: true, uncertainEnd: false };
+    mount("", "库li", "home");
+    dom.focus(); render();
+    expect(visibleHint()).toBe(false);
+    dom.value = "库里";
+    event("onCompositionEnd", { isTrusted: true }, "里");
+    expect(visibleHint()).toBe(false);
+    press("Enter", true, true, true);
+    // Key is a React event property; the trust flag belongs to nativeEvent.
+    prop("onKeyUp")?.({ key: "Enter", nativeEvent: { isTrusted: false } });
+    render();
+    expect(visibleHint()).toBe(false);
+    await waitForSuggestions();
+    expect(queries()).toEqual([]);
+    expect(harness.push).not.toHaveBeenCalled();
+    expect(store).not.toHaveBeenCalled();
+    prop("onKeyUp")?.({ key: "Enter", nativeEvent: { isTrusted: true } });
+    render();
+    expect(visibleHint()).toBe(true);
+    press("Enter", true, true);
+    expect(harness.push.mock.calls).toEqual([["/search?q=%E5%BA%93%E9%87%8C"]]);
+    expect(visibleHint()).toBe(false);
+  });
+
+  it("leaves no draft notice for short input, continued editing, clearing or another URL", async () => {
+    mount("", "C", "home");
+    dom.focus(); render();
+    expect(visibleHint()).toBe(false);
+    edit("Curry");
+    await waitForSuggestions();
+    expect(queries()).toEqual(["Curry"]);
+    expect(visibleHint()).toBe(false);
+
+    edit("Celtics", { isTrusted: false, inputType: "insertReplacementText", isComposing: false });
+    expect(visibleHint()).toBe(true);
+    (clear()?.props.onClick as (() => void) | undefined)?.();
+    render();
+    expect(visibleHint()).toBe(false);
+    expect(dom.value).toBe("");
+
+    edit("Lakers", { isTrusted: false, inputType: "insertReplacementText", isComposing: false });
+    expect(visibleHint()).toBe(true);
+    parameters = { ...parameters, initialQuery: "2544" };
+    harness.dirty = true; render();
+    expect(visibleHint()).toBe(false);
+    expect(dom.value).toBe("2544");
+  });
+});
+
+describe("physical composing-key signals before a composition event", () => {
+  const message = "Not searched yet. Press Enter or tap the search icon.";
+  const visible = () => elements(tree).some(node => node.type === "p" && node.props.children === message &&
+    (node.props.style as { visibility?: string } | undefined)?.visibility !== "hidden");
+  const announced = () => (elements(tree).find(node => node.props["aria-live"] === "polite")?.props.children as unknown[]).includes(message);
+  function send(type: "onKeyDown" | "onKeyUp", key: string | undefined, code: string | undefined, keyCode: number, trust: boolean, isComposing: boolean, repeat = false) {
+    const preventDefault = vi.fn();
+    if (type === "onKeyUp") {
+      const capture = vi.mocked(document.addEventListener).mock.calls.findLast(([name]) => name === "keyup")?.[1];
+      if (typeof capture === "function") capture({ key, code, keyCode, isTrusted: trust, isComposing } as globalThis.KeyboardEvent);
+    }
+    prop(type)?.({ key, code, keyCode, repeat, preventDefault, nativeEvent: { keyCode, isTrusted: trust, isComposing } });
+    render();
+    return preventDefault;
+  }
+
+  it.each(["page", "home"] as const)("waits for the matching trusted Process-key release before prompting on %s", async variant => {
+    mount("", "Curry", variant);
+    dom.focus(); render();
+    expect(visible()).toBe(true);
+    expect(announced()).toBe(true);
+    send("onKeyDown", "Process", "KeyA", 229, true, false);
+    expect(visible()).toBe(false);
+    expect(announced()).toBe(false);
+    send("onKeyUp", "Shift", "ShiftLeft", 16, true, false);
+    send("onKeyUp", "a", "KeyA", 65, false, false);
+    expect(visible()).toBe(false);
+    expect(announced()).toBe(false);
+    send("onKeyUp", "a", "KeyA", 65, true, false);
+    expect(visible()).toBe(true);
+    expect(announced()).toBe(true);
+    await waitForSuggestions();
+    expect(queries()).toEqual([]);
+    expect(harness.push).not.toHaveBeenCalled();
+    expect(store).not.toHaveBeenCalled();
+    press("Enter", true, true);
+    expect(harness.push.mock.calls).toEqual([["/search?q=Curry"]]);
+  });
+
+  it.each(["page", "home"] as const)("requires both the release and any actual composition to finish on %s", async variant => {
+    mount("", "Curry", variant);
+    dom.focus(); render();
+    send("onKeyDown", "a", "KeyA", 65, true, true);
+    expect(visible()).toBe(false);
+    expect(announced()).toBe(false);
+    send("onKeyUp", "a", "KeyA", 65, true, true);
+    expect(visible()).toBe(false);
+    event("onCompositionStart", { isTrusted: true });
+    event("onCompositionEnd", { isTrusted: false });
+    expect(visible()).toBe(false);
+    event("onCompositionEnd", { isTrusted: true });
+    expect(visible()).toBe(true);
+
+    send("onKeyDown", "Process", "KeyA", 229, true, true);
+    event("onCompositionStart", { isTrusted: true });
+    event("onCompositionEnd", { isTrusted: true });
+    expect(visible()).toBe(false);
+    expect(announced()).toBe(false);
+    send("onKeyUp", "a", "KeyA", 65, true, false);
+    expect(visible()).toBe(true);
+    expect(announced()).toBe(true);
+    await waitForSuggestions();
+    expect(queries()).toEqual([]);
+    expect(harness.push).not.toHaveBeenCalled();
+    expect(store).not.toHaveBeenCalled();
+  });
+  it.each([
+    ["page", "Unidentified", "", 229, false],
+    ["home", "Unidentified", "", 229, false],
+    ["page", "Unidentified", "Unidentified", 229, true],
+    ["home", "Unidentified", "Unidentified", 229, true],
+    ["page", undefined, undefined, 65, true],
+    ["home", undefined, undefined, 65, true],
+  ] as const)("waits for a trusted anonymous composing-key release on %s (%s / %s / %s / %s)", async (variant, key, code, keyCode, composing) => {
+    mount("", "Curry", variant);
+    dom.focus(); render();
+    expect(visible()).toBe(true);
+    const down = send("onKeyDown", key, code, keyCode, true, composing);
+    expect(down).not.toHaveBeenCalled();
+    expect(visible()).toBe(false);
+    expect(announced()).toBe(false);
+
+    send("onKeyUp", "Shift", "ShiftLeft", 16, true, false);
+    send("onKeyUp", "Process", "KeyA", 229, true, false);
+    send("onKeyUp", key, code, 0, true, false);
+    send("onKeyUp", key, code, 229, false, false);
+    expect(visible()).toBe(false);
+    expect(announced()).toBe(false);
+
+    event("onCompositionStart", { isTrusted: true });
+    if (!composing) {
+      event("onCompositionEnd", { isTrusted: true });
+      expect(visible()).toBe(false);
+      send("onKeyUp", key, code, 229, true, false);
+    } else {
+      send("onKeyUp", key, code, keyCode, true, true);
+      event("onCompositionEnd", { isTrusted: false });
+      expect(visible()).toBe(false);
+      event("onCompositionEnd", { isTrusted: true });
+    }
+    expect(visible()).toBe(true);
+    expect(announced()).toBe(true);
+    await waitForSuggestions();
+    expect(queries()).toEqual([]);
+    expect(harness.push).not.toHaveBeenCalled();
+    expect(store).not.toHaveBeenCalled();
+  });
+
+  it("does not carry unpaired anonymous signals across real Clear, confirmation or a replaced URL", () => {
+    mount("", "Curry", "page");
+    dom.focus(); render();
+    send("onKeyDown", "Unidentified", "", 229, true, false);
+    expect(visible()).toBe(false);
+    (clear()?.props.onClick as (() => void) | undefined)?.(); render();
+    edit("Lakers", { isTrusted: false, inputType: "insertReplacementText", isComposing: false });
+    expect(visible()).toBe(true);
+
+    send("onKeyDown", "Unidentified", "", 229, true, false);
+    press("Enter", true, true);
+    expect(harness.push.mock.calls).toEqual([["/search?q=Lakers"]]);
+    expect(visible()).toBe(false);
+    edit("Celtics", { isTrusted: false, inputType: "insertReplacementText", isComposing: false });
+    dom.focus(); render();
+    expect(visible()).toBe(true);
+
+    send("onKeyDown", "Unidentified", "", 229, true, false);
+    parameters = { ...parameters, initialQuery: "2544" };
+    harness.dirty = true; render();
+    edit("Jordan", { isTrusted: false, inputType: "insertReplacementText", isComposing: false });
+    expect(visible()).toBe(true);
+  });
+
+  it("waits for both anonymous signals without counting auto-repeat as a second press", () => {
+    mount("", "Curry", "home");
+    dom.focus(); render();
+    send("onKeyDown", "Unidentified", "", 229, true, false);
+    send("onKeyDown", "Unidentified", "", 229, true, false, true);
+    send("onKeyDown", "Unidentified", "", 229, true, false);
+    expect(visible()).toBe(false);
+    send("onKeyUp", "Unidentified", "", 229, true, false);
+    expect(visible()).toBe(false);
+    send("onKeyUp", "Unidentified", "", 229, true, false);
+    expect(visible()).toBe(true);
+    expect(harness.push).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["page", "named", "clear"],
+    ["home", "mixed", "clear"],
+    ["page", "mixed", "submit"],
+    ["home", "named", "submit"],
+    ["page", "named", "edit"],
+    ["home", "mixed", "edit"],
+    ["page", "mixed", "url"],
+    ["home", "named", "unmount"],
+  ] as const)("retires a %s draft with %s signals on %s, not on blur or unrelated release", async (variant, signals, action) => {
+    mount("", "Curry", variant);
+    dom.focus(); render();
+    send("onKeyDown", "Process", "KeyA", 229, true, false);
+    if (signals === "mixed") send("onKeyDown", "Unidentified", "", 229, true, false);
+    const listeners = () => vi.mocked(document.addEventListener).mock.calls.filter(([name]) => name === "keyup");
+    expect(listeners()).toHaveLength(1);
+    const registration = listeners()[0];
+    const removed = () => vi.mocked(document.removeEventListener).mock.calls.some(([type, handler]) => type === "keyup" && handler === registration[1]);
+    expect(visible()).toBe(false);
+    focusedElement = null; event("onBlur", { isTrusted: true });
+    send("onKeyUp", "Shift", "ShiftLeft", 16, true, false);
+    send("onKeyUp", "a", "KeyA", 65, false, false);
+    dom.focus(); render();
+    expect(visible()).toBe(false);
+    expect(announced()).toBe(false);
+    expect(removed()).toBe(false);
+
+    if (action === "clear") {
+      (clear()?.props.onClick as (() => void) | undefined)?.();
+      render();
+      expect(dom.value).toBe("");
+    } else if (action === "submit") {
+      press("Enter", true, true);
+      expect(harness.push.mock.calls).toEqual([["/search?q=Curry"]]);
+    } else if (action === "edit") {
+      edit("Curry edited");
+    } else if (action === "url") {
+      parameters = { ...parameters, initialQuery: "2544" };
+      harness.dirty = true; render();
+      expect(dom.value).toBe("2544");
+    } else {
+      for (const slot of harness.slots) (slot?.value as Effect | undefined)?.cleanup?.();
+      harness.slots = []; harness.dirty = true;
+      mount("", "Timberwolves", variant);
+    }
+    expect(removed()).toBe(true);
+    edit("Timberwolves", { isTrusted: false, inputType: "insertReplacementText", isComposing: false });
+    dom.focus(); render();
+    expect(visible()).toBe(true);
+    expect(announced()).toBe(true);
+    expect(listeners()).toHaveLength(1);
+    await waitForSuggestions();
+    expect(queries()).toEqual([]);
+    expect(harness.push.mock.calls).toHaveLength(action === "submit" ? 1 : 0);
+    expect(store).not.toHaveBeenCalled();
+  });
+
+});
