@@ -351,3 +351,81 @@ it("focuses only the requested box button and centers the complete compact row, 
   expect(scrollButton).not.toHaveBeenCalled();
   expect(focus.mock.invocationCallOrder[0]).toBeLessThan(scrollSummary.mock.invocationCallOrder[0]);
 });
+
+function leadersMarkup(html: string) {
+  return html.match(/<details\b[\s\S]*?<\/details>/)?.[0] ?? "";
+}
+
+it.each([true, false])("compares each team's leaders without changing table cells or adding another link (%s)", zh => {
+  const input = fixture();
+  input.box.game.away.players = input.box.game.away.players.map((player, i) => ({
+    ...player, ...(i < 2 ? { firstName: "Original", familyName: "Same‑Name" } : {}),
+    statistics: { ...player.statistics, reboundsTotal: i < 2 ? 9 : 1, assists: 0 },
+  }));
+  input.box.game.home.players = input.box.game.home.players.map((player, i) => ({
+    ...player, statistics: { ...player.statistics, reboundsTotal: i === 4 ? 12 : 2, assists: i === 1 ? 14 : 1 },
+  }));
+  const html = renderToStaticMarkup(officialBox(input, game, zone, zh));
+  const summary = leadersMarkup(html);
+  expect(summary).toContain(zh ? "两队单项最高" : "Team leaders");
+  expect(summary).toContain("min-h-[44px]");
+  expect(summary.match(/<details[^>]+>/)?.[0]).not.toMatch(/\bopen\b/);
+  expect(summary).toContain("NYK");
+  expect(summary).toContain("HOU");
+  expect(summary).toContain(zh ? "没有高于 0 的记录" : "No value above 0");
+  expect(summary).toContain("Original Same‑Name");
+  expect(summary).toContain("Example Player15");
+  expect(summary).toContain("Example Player12");
+  expect(summary.match(/Original Same‑Name/g)).toHaveLength(4);
+  expect(summary).not.toContain('<a ');
+  expect(html.match(/<table/g)).toHaveLength(2);
+  expect(numericCells(html)).toHaveLength(40);
+});
+
+it("keeps unavailable and conflicting box summaries out of the UI", () => {
+  const unavailable = { ...fixture(), box: { status: "unavailable" } };
+  expect(leadersMarkup(renderToStaticMarkup(officialBox(unavailable, game, zone, false)))).toBe("");
+  const changed = fixture();
+  changed.game.away.score++;
+  changed.game.away.periodPoints[3]++;
+  expect(leadersMarkup(renderToStaticMarkup(officialBox(changed, game, zone, false, () => {})))).toBe("");
+});
+
+it.each([true, false])("binds the exact metric, value, team and ordered players in each leader cell (%s)", zh => {
+  const input = fixture();
+  const records = [
+    [[25, 8, 0], [25, 4, 0], [20, 8, 0], [15, 1, 0], [15, 1, 0]],
+    [[15, 3, 11], [16, 12, 3], [17, 2, 11], [20, 4, 1], [22, 1, 1]],
+  ];
+  for (const [index, side] of [input.box.game.away, input.box.game.home].entries()) {
+    side.players = side.players.map((player, i) => {
+      const [points, reboundsTotal, assists] = records[index][i];
+      return { ...player, statistics: { ...player.statistics, points, reboundsTotal, assists } };
+    });
+  }
+  const summary = leadersMarkup(renderToStaticMarkup(officialBox(input, game, zone, zh)));
+  const [header, body] = summary.split('<dl');
+  const away = zh ? "客队 NYK" : "Away NYK", home = zh ? "主队 HOU" : "Home HOU";
+  expect(header.match(/<span>([^<]+)<\/span>/g)?.slice(-2)).toEqual([`<span>${away}</span>`, `<span>${home}</span>`]);
+  const rows = [...body.matchAll(/<dt[^>]*>([^<]+)<\/dt>([\s\S]*?)<\/div>/g)].map(([, metric, row]) => ({
+    metric,
+    cells: [...row.matchAll(/<dd[^>]*><span[^>]*>([^<]+): <\/span>(?:<strong[^>]*>(\d+)<\/strong> ([^<]+)|<span[^>]*>([^<]+)<\/span>)<\/dd>/g)]
+      .map(([, side, value, players, zero]) => [side, value ? Number(value) : null, players?.split(zh ? "；" : "; ") ?? zero]),
+  }));
+  expect(rows).toEqual([
+    { metric: zh ? "得分" : "Points", cells: [[away, 25, ["Example Player1", "Example Player2"]], [home, 22, ["Example Player15"]]] },
+    { metric: zh ? "篮板" : "Rebounds", cells: [[away, 8, ["Example Player1", "Example Player3"]], [home, 12, ["Example Player12"]]] },
+    { metric: zh ? "助攻" : "Assists", cells: [[away, null, zh ? "没有高于 0 的记录" : "No value above 0"], [home, 11, ["Example Player11", "Example Player13"]]] },
+  ]);
+});
+
+it("does not turn a missing statistic into zero or expose a partial table", () => {
+  const input = fixture();
+  const [player, ...other] = input.box.game.home.players;
+  const { assists: _missing, ...statistics } = player.statistics;
+  expect(_missing).toBe(2);
+  const invalid = { ...input, box: { ...input.box, game: {
+    ...input.box.game, home: { ...input.box.game.home, players: [{ ...player, statistics }, ...other] },
+  } } };
+  expect(officialBox(invalid, game, zone, false)).toBeNull();
+});
