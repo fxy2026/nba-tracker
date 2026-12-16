@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useEffectEvent, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { offsetCalendarDate } from "@/lib/calendar-date";
 import { createZonedCalendarDate } from "@/lib/zoned-calendar-date";
+import { subscribeToOfficialCardReturn, takeOfficialCardReturn } from "./official-card-return";
 import type { EspnScoreGame, EspnScoreboardView } from "@/lib/espn-scoreboard";
 
 type LookupFeedback = "loading" | "error" | "unverified" | "found";
@@ -178,6 +179,31 @@ export default function OfficialFinalsPanel({ view, zh, children }: {
   view: EspnScoreboardView; zh: boolean; children?: (lookup: OfficialCardAction) => ReactNode;
 }) {
   const current = useSyncExternalStore(watchDate, easternToday, serverDate);
+  const returnScope = useId();
+  const restore = useEffectEvent(() => {
+    if (!current) return;
+    const key = takeOfficialCardReturn(view, canReadOfficialDate);
+    const game = key ? view.games.find(row => row.key === key) : null;
+    if (!game || !easternCardDate(view, game, current)) return;
+    const trigger = document.getElementById(returnScope + key);
+    const card = trigger?.closest("article");
+    const focused = document.activeElement;
+    if (!(trigger instanceof HTMLButtonElement) || !card || card.closest("[hidden],[inert]") ||
+        (focused !== document.body && focused !== trigger)) return;
+    card.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+    trigger.focus({ preventScroll: true });
+  });
+  useEffect(() => {
+    let frame = 0;
+    const schedule = () => {
+      cancelAnimationFrame(frame);
+      // Let browser/Next finish normal history scroll restoration first.
+      frame = requestAnimationFrame(() => { frame = requestAnimationFrame(restore); });
+    };
+    const unsubscribe = subscribeToOfficialCardReturn(schedule);
+    schedule();
+    return () => { unsubscribe(); cancelAnimationFrame(frame); };
+  }, [current, view]);
   const [selection, setSelection] = useState<Lookup | null>(null);
   const [feedback, setFeedback] = useState<{ intent: Lookup; phase: LookupFeedback } | null>(null);
   const dates = [...new Set(view.games.map(game => easternCardDate(view, game, current))
@@ -193,7 +219,7 @@ export default function OfficialFinalsPanel({ view, zh, children }: {
     if (!date || !game.home.tricode || !game.away.tricode || game.home.tricode === game.away.tricode) return null;
     const text = zh ? "查找本站技术统计" : "Find box score";
     const selected = lookup?.game === game ? lookup : null;
-    return <><button type="button" className="mt-2 me-8 inline-flex min-h-[44px] items-center rounded-md border border-accent/40 bg-accent/10 px-2 text-sm font-semibold text-accent hover:bg-accent/20 scroll-mt-[calc(5rem+env(safe-area-inset-top,0px))] sm:scroll-mb-[8px]"
+    return <><button id={returnScope + game.key} type="button" className="mt-2 me-8 inline-flex min-h-[44px] items-center rounded-md border border-accent/40 bg-accent/10 px-2 text-sm font-semibold text-accent hover:bg-accent/20 scroll-mt-[calc(5rem+env(safe-area-inset-top,0px))] sm:scroll-mb-[8px]"
       aria-label={`${text} · ${game.away.name} · ${game.home.name}`}
       onBlur={() => selected?.abandonFocus()}
       onKeyDown={event => { if (event.key === "Escape" && selected) setSelection(null); }}

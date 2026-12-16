@@ -8,6 +8,7 @@ import { currentSeason } from "@/lib/constants";
 import { TEAM_META } from "@/lib/teams";
 import { createZonedCalendarDate } from "@/lib/zoned-calendar-date";
 import { matchOfficialFinalForCard } from "@/lib/official-finals-card-match";
+import { trackOfficialCardReturn } from "./official-card-return";
 import { OfficialDisclosure, canReadOfficialDate, fetchOfficial, useOfficialCardLookup } from "./OfficialFinalsPanel";
 
 const et = createZonedCalendarDate("America/New_York");
@@ -116,9 +117,10 @@ function verifiedPlayerLinks(value: unknown, game: NbaPublicBox["game"]): Readon
   return verified;
 }
 
-function PlayerTable({ side, away, zh, verified }: {
-  side: NbaPublicBoxSide; away: boolean; zh: boolean; verified: ReadonlySet<number>;
+function PlayerTable({ side, away, zh, verified, returnTo }: {
+  side: NbaPublicBoxSide; away: boolean; zh: boolean; verified: ReadonlySet<number>; returnTo: ReturnContext | undefined;
 }) {
+  const context = useOfficialCardLookup();
   const title = away ? (zh ? "客队" : "Away") : (zh ? "主队" : "Home");
   return <table className="mt-3 w-full table-fixed text-right text-xs leading-5 tabular-nums">
     <caption className="py-2 text-left text-sm font-semibold">{title} · {side.tricode} · {side.score}</caption>
@@ -136,6 +138,15 @@ function PlayerTable({ side, away, zh, verified }: {
         <th scope="row" className={`${linked ? "py-0" : "py-2"} pr-1 text-left font-medium [overflow-wrap:anywhere]`}>
           {linked
             ? <Link href={`/player/${player.personId}`} prefetch={false}
+                onClick={event => {
+                  if (!returnTo || !context?.lookup || event.defaultPrevented || !event.nativeEvent.isTrusted ||
+                      event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+                  const { lookup, view } = context;
+                  const { game, finals } = returnTo;
+                  if (lookup.date !== game.gameDate || !canReadOfficialDate(lookup.date) ||
+                      matchOfficialFinalForCard(view, lookup.game, lookup.date, finals) !== game.nbaGameId) return;
+                  trackOfficialCardReturn(view, lookup.game, game, event.currentTarget.href);
+                }}
                 className="flex min-h-[44px] min-w-0 items-center rounded-sm text-accent underline underline-offset-2 focus-visible:bg-accent/10 scroll-mt-[calc(5rem+env(safe-area-inset-top,0px))] sm:scroll-mb-[8px]">
                 <span className="min-w-0">{name}</span>
               </Link>
@@ -184,7 +195,9 @@ function TeamLeaders({ away, home, zh }: { away: NbaPublicBoxSide; home: NbaPubl
   </details>;
 }
 
-export function officialBox(value: unknown, selected: NbaPublicFinal, zone: string, zh: boolean, reloadDay?: () => void) {
+type ReturnContext = { game: NbaPublicFinal; finals: readonly NbaPublicFinal[] };
+export function officialBox(value: unknown, selected: NbaPublicFinal, zone: string, zh: boolean, reloadDay?: () => void,
+  returnTo?: ReturnContext) {
   const body = value as OfficialFinalsGameView | null;
   if (body?.status !== "ready" || body.kind !== "game" || body.complete !== false || body.date !== selected.gameDate ||
       !validSource(body.source, dayUrl(selected.gameDate))) return null;
@@ -221,8 +234,8 @@ export function officialBox(value: unknown, selected: NbaPublicFinal, zone: stri
     <p className="text-xs text-text-secondary">{zh ? "仅列有上场时间的球员。" : "Only players with recorded minutes are shown."}</p>
     {timingNote && <p className="text-xs text-text-secondary">{timingNote}</p>}
     <TeamLeaders key={game.nbaGameId} away={game.away} home={game.home} zh={zh} />
-    <PlayerTable side={game.away} away zh={zh} verified={verified} />
-    <PlayerTable side={game.home} away={false} zh={zh} verified={verified} />
+    <PlayerTable side={game.away} away zh={zh} verified={verified} returnTo={returnTo} />
+    <PlayerTable side={game.home} away={false} zh={zh} verified={verified} returnTo={returnTo} />
     <Receipt source={source} zone={zone} zh={zh} box />
   </div>;
 }
@@ -283,7 +296,8 @@ export function officialDay(value: unknown, date: string, zone: string, zh: bool
       </div>
       </>} label={zh ? "本场技术统计" : "Box score"} context={game.away.tricode + " @ " + game.home.tricode} zh={zh}
         failure={zh ? "本场球员技术统计暂不可用，已保留核实的终场比分。" : "The box score is unavailable. The verified final remains visible."}
-        load={async signal => officialBox(await fetchOfficial(new URLSearchParams({ date, gameId: game.nbaGameId }), signal), game, zone, zh, reloadDay)} />
+        load={async signal => officialBox(await fetchOfficial(new URLSearchParams({ date, gameId: game.nbaGameId }), signal), game, zone, zh, reloadDay,
+          { game, finals: body.finals })} />
     </li>)}</ul>
   </LocatedOfficialDay>;
 }
