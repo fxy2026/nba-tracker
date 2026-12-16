@@ -9,7 +9,7 @@ vi.mock("next/link", async original => {
   const { default: Link } = await original<typeof import("next/link")>();
   return { default: (props: ComponentProps<typeof Link>) => <Link {...props} data-prefetch={String(props.prefetch)} /> };
 });
-import { focusOfficialBox, officialBox, officialDay } from "./OfficialFinalsRows";
+import { focusOfficialBox, officialBox, officialDay, recheckedOfficialBox, recheckedCardForPlayerLink } from "./OfficialFinalsRows";
 
 const zone = "Asia/Singapore", date = "2026-12-14";
 const game: NbaPublicFinal = {
@@ -428,4 +428,37 @@ it("does not turn a missing statistic into zero or expose a partial table", () =
     ...input.box.game, home: { ...input.box.game.home, players: [{ ...player, statistics }, ...other] },
   } } };
   expect(officialBox(invalid, game, zone, false)).toBeNull();
+});
+
+it("renders a newly verified single-game recheck without any day-reload path", () => {
+  const html = renderToStaticMarkup(recheckedOfficialBox(fixture(), game, zone, false));
+  expect(html).toContain("Team leaders");
+  expect(html).not.toContain("Reload final scores for this day");
+});
+it.each(["score", "tipoff", "day proof", "box proof"] as const)("rejects a rechecked box with changed %s", change => {
+  const body = fixture();
+  if (change === "score") body.game.home.score++;
+  if (change === "tipoff") body.game.gameDateTimeUTC = "2026-12-15T02:30:00Z";
+  if (change === "day proof") body.source.observedAt = body.game.gameDateTimeUTC;
+  if (change === "box proof") body.box.source.url = "https://example.test/box-score";
+  expect(recheckedOfficialBox(body, game, zone, false)).toBeNull();
+});
+
+it("re-registers the confirmed recheck against current competition, not a fabricated day list", () => {
+  const card = {
+    source: "espn" as const, eventId: "1", key: "espn:1", tipoffUTC: game.gameDateTimeUTC,
+    seasonYear: Number(game.season.slice(0, 4)) + 1, seasonType: 2 as const, status: "final" as const, statusText: "", sourceUrl: null,
+    away: { id: "18", name: "New York", tricode: "NYK", abbreviation: "NY", score: game.away.score },
+    home: { id: "10", name: "Houston", tricode: "HOU", abbreviation: "HOU", score: game.home.score },
+  };
+  const slate = { source: "espn" as const, state: "ready" as const, date: "2026-12-15", timeZone: zone,
+    retrievedAtUTC: "2026-12-15T13:00:00Z", games: [card] };
+  const identity = { key: card.key, sourceUrl: card.sourceUrl, date: slate.date, zone, final: game };
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-12-15T15:00:00Z"));
+    expect(recheckedCardForPlayerLink(slate, identity, game)).toBe(card);
+    expect(recheckedCardForPlayerLink({ ...slate, games: [card, { ...card, key: "espn:2", status: "live" }] }, identity, game)).toBeNull();
+    expect(recheckedCardForPlayerLink({ ...slate, games: [{ ...card, sourceUrl: "https://www.espn.com/nba/game/_/gameId/1" }] }, identity, game)).toBeNull();
+  } finally { vi.useRealTimers(); }
 });

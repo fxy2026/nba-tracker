@@ -2,6 +2,7 @@ import { useEffect, useRef, type ReactNode } from "react";
 import Link from "next/link";
 import type { NbaPublicBox, NbaPublicBoxSide } from "@/lib/nba-public-box";
 import { validateNbaPublicBoxMinutesDiscrepancy } from "@/lib/nba-public-box-minutes";
+import type { EspnScoreboardView } from "@/lib/espn-scoreboard";
 import type { NbaPublicFinal } from "@/lib/nba-public-finals";
 import type { OfficialFinalsDayView, OfficialFinalsGameView, OfficialFinalsPlayerProfileHint, OfficialFinalsSource } from "@/lib/official-finals-view";
 import { currentSeason } from "@/lib/constants";
@@ -9,7 +10,7 @@ import { TEAM_META } from "@/lib/teams";
 import { createZonedCalendarDate } from "@/lib/zoned-calendar-date";
 import { matchOfficialFinalForCard } from "@/lib/official-finals-card-match";
 import { trackOfficialCardReturn } from "./official-card-return";
-import { OfficialDisclosure, canReadOfficialDate, fetchOfficial, useOfficialCardLookup } from "./OfficialFinalsPanel";
+import { type RecheckIdentity, canRecheckOfficialCard, OfficialDisclosure, canReadOfficialDate, fetchOfficial, useOfficialCardLookup } from "./OfficialFinalsPanel";
 
 const et = createZonedCalendarDate("America/New_York");
 const dayUrl = (date: string) => "https://www.nba.com/games?date=" + date;
@@ -117,6 +118,11 @@ function verifiedPlayerLinks(value: unknown, game: NbaPublicBox["game"]): Readon
   return verified;
 }
 
+export function recheckedCardForPlayerLink(view: EspnScoreboardView, identity: RecheckIdentity, game: NbaPublicFinal) {
+  const original = view.games.find(card => card.key === identity.key);
+  return original && canRecheckOfficialCard({ ...identity, final: game }, view, original) ? original : null;
+}
+
 function PlayerTable({ side, away, zh, verified, returnTo }: {
   side: NbaPublicBoxSide; away: boolean; zh: boolean; verified: ReadonlySet<number>; returnTo: ReturnContext | undefined;
 }) {
@@ -139,11 +145,16 @@ function PlayerTable({ side, away, zh, verified, returnTo }: {
           {linked
             ? <Link href={`/player/${player.personId}`} prefetch={false}
                 onClick={event => {
-                  if (!returnTo || !context?.lookup || event.defaultPrevented || !event.nativeEvent.isTrusted ||
+                  if (!returnTo || !context || event.defaultPrevented || !event.nativeEvent.isTrusted ||
                       event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
                   const { lookup, view } = context;
+                  if ("recheck" in returnTo) {
+                    const card = recheckedCardForPlayerLink(view, returnTo.recheck, returnTo.game);
+                    if (card) trackOfficialCardReturn(view, card, returnTo.game, event.currentTarget.href);
+                    return;
+                  }
                   const { game, finals } = returnTo;
-                  if (lookup.date !== game.gameDate || !canReadOfficialDate(lookup.date) ||
+                  if (!lookup || lookup.date !== game.gameDate || !canReadOfficialDate(lookup.date) ||
                       matchOfficialFinalForCard(view, lookup.game, lookup.date, finals) !== game.nbaGameId) return;
                   trackOfficialCardReturn(view, lookup.game, game, event.currentTarget.href);
                 }}
@@ -195,7 +206,17 @@ function TeamLeaders({ away, home, zh }: { away: NbaPublicBoxSide; home: NbaPubl
   </details>;
 }
 
-type ReturnContext = { game: NbaPublicFinal; finals: readonly NbaPublicFinal[] };
+/** Recheck a single game against the previously verified identity, never
+ * against an identity first obtained from the recheck response itself. */
+export function recheckedOfficialBox(value: unknown, selected: NbaPublicFinal, zone: string, zh: boolean, recheck?: RecheckIdentity) {
+  const body = value as OfficialFinalsGameView | null;
+  if (body?.kind !== "game" || body.status !== "ready" || !matches(body.game, selected) ||
+      !validSource(body.source, dayUrl(selected.gameDate)) ||
+      !validFinal(body.game, selected.gameDate, body.source.observedAt)) return null;
+  return officialBox(body, selected, zone, zh, undefined, recheck ? { game: body.game, recheck } : undefined);
+}
+
+type ReturnContext = { game: NbaPublicFinal; finals: readonly NbaPublicFinal[] } | { game: NbaPublicFinal; recheck: RecheckIdentity };
 export function officialBox(value: unknown, selected: NbaPublicFinal, zone: string, zh: boolean, reloadDay?: () => void,
   returnTo?: ReturnContext) {
   const body = value as OfficialFinalsGameView | null;

@@ -1,7 +1,9 @@
-import { Component, createContext, useContext, useEffect, useEffectEvent, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Component, createContext, useContext, useEffect, useEffectEvent, useId, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { offsetCalendarDate } from "@/lib/calendar-date";
 import { createZonedCalendarDate } from "@/lib/zoned-calendar-date";
 import { subscribeToOfficialCardReturn, takeOfficialCardReturn } from "./official-card-return";
+import type { NbaPublicFinal } from "@/lib/nba-public-finals";
+import { matchOfficialFinalForCard } from "@/lib/official-finals-card-match";
 import type { EspnScoreGame, EspnScoreboardView } from "@/lib/espn-scoreboard";
 
 type LookupFeedback = "loading" | "error" | "unverified" | "found";
@@ -41,7 +43,7 @@ export function captureLookupReading(section: HTMLElement, scrollY: number, top:
     ? { card: section, top: sectionEnd, edge: "bottom" } : null;
 }
 
-type ReadingBoundaryProps = { lookup?: Lookup | null; change: string; children: ReactNode };
+type ReadingBoundaryProps = { lookup?: Pick<Lookup, "trigger" | "isReading"> | null; change: string; children: ReactNode };
 /** Snapshot around this lookup's own DOM commit, not an earlier scroll event.
  * Measuring again after layout accounts for any browser scroll anchoring. */
 class LookupReadingBoundary extends Component<ReadingBoundaryProps, object, ReadingAnchor | null> {
@@ -68,14 +70,14 @@ class LookupReadingBoundary extends Component<ReadingBoundaryProps, object, Read
 
 type DisclosureProps = {
   label: string; context: string; failure: string; zh: boolean;
-  external?: Lookup | null; clearLookup?: () => void; boxSummary?: ReactNode;
+  external?: Lookup | null; clearLookup?: () => void; onManualRead?: () => void; boxSummary?: ReactNode;
   load: (signal: AbortSignal, reload: () => void) => Promise<ReactNode>;
 };
 type Content = { state: "closed" | "busy" | "error" } | { state: "ready"; rows: ReactNode };
 
 /** The only request entry point is an explicit user action. The parent keys
  * each disclosure by its calendar scope, not by its place in the list. */
-export function OfficialDisclosure({ label, context, failure, zh, load, external, clearLookup, boxSummary }: DisclosureProps) {
+export function OfficialDisclosure({ label, context, failure, zh, load, external, clearLookup, onManualRead, boxSummary }: DisclosureProps) {
   const id = useId();
   const button = useRef<HTMLButtonElement>(null);
   const pending = useRef<AbortController | null>(null);
@@ -99,6 +101,7 @@ export function OfficialDisclosure({ label, context, failure, zh, load, external
     void request();
   }
   async function request(fromCard = false) {
+    if (!fromCard) onManualRead?.();
     if (pending.current) return;
     const controller = new AbortController();
     cardOwned.current = fromCard;
@@ -298,14 +301,145 @@ export function watchOfficialLookupReading(host: Window) {
   return { isReading: () => reading, canFocus: () => mayFocus, abandonFocus, stop };
 }
 
+const RECHECK_OFFER_MS = 30_000;
+const RECHECK_REQUEST_MS = 22_000;
+export type RecheckIdentity = { key: string; sourceUrl: string | null; date: string; zone: string; final: NbaPublicFinal };
+type RecheckOffer = RecheckIdentity & { expires: number };
+
+export function recheckTimerDelay(deadline: number, now: number) {
+  return Math.max(0, Math.ceil(deadline - now));
+}
+
+export function canRecheckOfficialCard(offer: RecheckIdentity, view: EspnScoreboardView, card: EspnScoreGame) {
+  return offer.key === card.key && offer.sourceUrl === card.sourceUrl && offer.date === view.date && offer.zone === view.timeZone &&
+    canReadOfficialDate(offer.final.gameDate) &&
+    matchOfficialFinalForCard(view, card, offer.final.gameDate, [offer.final]) === offer.final.nbaGameId;
+}
+
+function OfficialRecheck({ offer, view, card, zh, dismiss, request }: {
+  offer: RecheckOffer; view: EspnScoreboardView; card: EspnScoreGame; zh: boolean; dismiss: () => void;
+  request: RefObject<AbortController | null>;
+}) {
+  const id = useId();
+  const action = useRef(false);
+  const surface = useRef<HTMLDivElement>(null);
+  const [anchor, setAnchor] = useState<(Pick<Lookup, "trigger" | "isReading"> & { stop: () => void }) | null>(null);
+  const [state, setState] = useState<{ phase: "idle" | "busy" | "failed" } | { phase: "ready"; rows: ReactNode }>({ phase: "idle" });
+  const close = useEffectEvent(() => { if (surface.current) cancelFrom(surface.current); else dismiss(); });
+  useEffect(() => () => anchor?.stop(), [anchor]);
+  function cancelFrom(target: HTMLElement) {
+    const source = target.closest("article")?.querySelector<HTMLButtonElement>("button[data-official-recheck-source]");
+    const focused = target.ownerDocument.activeElement;
+    if (target.contains(focused) && source?.isConnected) {
+      const host = target.ownerDocument.defaultView;
+      const rect = source.getBoundingClientRect();
+      const offset = host?.visualViewport?.offsetTop ?? 0;
+      const css = host?.getComputedStyle(target.ownerDocument.documentElement);
+      const top = offset + (parseFloat(css?.scrollPaddingTop ?? "") || 0);
+      const bottom = offset + (host?.visualViewport?.height ?? host?.innerHeight ?? 0) -
+        (parseFloat(css?.scrollPaddingBottom ?? "") || 0);
+      if (rect.height > 0 && rect.top >= top && rect.bottom <= bottom) source.focus({ preventScroll: true });
+    }
+    request.current?.abort();
+    anchor?.stop();
+    dismiss();
+  }
+  useEffect(() => {
+    let timer: number;
+    function expire() {
+      window.clearTimeout(timer);
+      if (action.current) return;
+      const delay = recheckTimerDelay(offer.expires, performance.now());
+      if (delay === 0) close();
+      else timer = window.setTimeout(expire, delay);
+    }
+    function leave() { request.current?.abort(); close(); }
+    timer = window.setTimeout(expire, recheckTimerDelay(offer.expires, performance.now()));
+    window.addEventListener("focus", expire);
+    window.addEventListener("pagehide", leave);
+    document.addEventListener("visibilitychange", expire);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", expire);
+      window.removeEventListener("pagehide", leave);
+      document.removeEventListener("visibilitychange", expire);
+      request.current?.abort();
+      request.current = null;
+    };
+  }, [offer, request]);
+
+  async function activate(trigger: HTMLButtonElement) {
+    if (action.current) { cancelFrom(trigger); return; }
+    if (performance.now() >= offer.expires || !canRecheckOfficialCard(offer, view, card)) { cancelFrom(trigger); return; }
+    action.current = true;
+    const reading = watchOfficialLookupReading(window);
+    setAnchor({ trigger, isReading: reading.isReading, stop: reading.stop });
+    const controller = new AbortController();
+    request.current = controller;
+    setState({ phase: "busy" });
+    const deadline = window.setTimeout(() => {
+      if (request.current !== controller) return;
+      request.current = null;
+      controller.abort();
+      setState({ phase: "failed" });
+    }, RECHECK_REQUEST_MS);
+    controller.signal.addEventListener("abort", () => window.clearTimeout(deadline), { once: true });
+    try {
+      const [rows, value] = await Promise.all([
+        import("./OfficialFinalsRows"),
+        fetchOfficial(new URLSearchParams({ date: offer.final.gameDate, gameId: offer.final.nbaGameId }), controller.signal),
+      ]);
+      if (request.current === controller && !controller.signal.aborted) {
+        const result = canReadOfficialDate(offer.final.gameDate) ? rows.recheckedOfficialBox(value, offer.final, offer.zone, zh, offer) : null;
+        setState(result ? { phase: "ready", rows: result } : { phase: "failed" });
+      }
+    } catch {
+      if (request.current === controller && !controller.signal.aborted) setState({ phase: "failed" });
+    } finally {
+      window.clearTimeout(deadline);
+      reading.stop();
+      if (request.current === controller) request.current = null;
+    }
+  }
+
+  const label = zh ? "重查本场技术统计" : "Recheck this box score";
+  return <LookupReadingBoundary lookup={anchor} change={state.phase}><div ref={surface} className="my-8 min-w-0" onKeyDown={event => {
+    if (event.key === "Escape") { event.stopPropagation(); cancelFrom(event.currentTarget); }
+  }}>
+    <button data-official-recheck type="button" className="min-h-11 rounded-md border border-accent/40 px-2 text-sm font-semibold text-accent focus-visible:bg-accent/10"
+      aria-expanded={state.phase !== "idle"} aria-controls={id} onClick={event => void activate(event.currentTarget)}>
+      {state.phase === "busy" ? (zh ? "取消重查" : "Cancel recheck")
+        : state.phase !== "idle" ? (zh ? "关闭重查" : "Close recheck") : label}
+    </button>
+    <div id={id} hidden={state.phase === "idle"}>
+      <p role="status" className={state.phase === "ready" ? "sr-only" : "text-xs text-text-secondary"}>
+        {state.phase === "busy" ? (zh ? "正在核实本场…" : "Checking this game…")
+          : state.phase === "ready" ? (zh ? "已载入本场技术统计。" : "Box score loaded.")
+          : state.phase === "failed" ? (zh ? "无法核实本场，请用原入口按日查找。" : "Could not verify this game. Use Find box score to look up the day.")
+          : null}
+      </p>
+      {state.phase === "ready" && <div role="region" tabIndex={0} aria-label={label}
+        className="max-h-[45dvh] overflow-auto">{state.rows}</div>}
+    </div>
+  </div></LookupReadingBoundary>;
+}
+
 export default function OfficialFinalsPanel({ view, zh, children }: {
   view: EspnScoreboardView; zh: boolean; children?: (lookup: OfficialCardAction) => ReactNode;
 }) {
   const current = useSyncExternalStore(watchDate, easternToday, serverDate);
   const returnScope = useId();
+  const [offer, setOffer] = useState<RecheckOffer | null>(null);
+  const recheckRequest = useRef<AbortController | null>(null);
+  function cancelRecheck() {
+    recheckRequest.current?.abort();
+    recheckRequest.current = null;
+    setOffer(null);
+  }
   const restore = useEffectEvent(() => {
     if (!current) return;
-    const key = takeOfficialCardReturn(view, canReadOfficialDate);
+    const returned: { final?: NbaPublicFinal } = {};
+    const key = takeOfficialCardReturn(view, canReadOfficialDate, final => { returned.final = final; });
     const game = key ? view.games.find(row => row.key === key) : null;
     if (!game || !easternCardDate(view, game, current)) return;
     const trigger = document.getElementById(returnScope + key);
@@ -315,6 +449,11 @@ export default function OfficialFinalsPanel({ view, zh, children }: {
         (focused !== document.body && focused !== trigger)) return;
     card.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
     trigger.focus({ preventScroll: true });
+    if (document.activeElement === trigger && returned.final) {
+      const candidate = { key: game.key, sourceUrl: game.sourceUrl, date: view.date, zone: view.timeZone,
+        final: returned.final, expires: performance.now() + RECHECK_OFFER_MS };
+      if (canRecheckOfficialCard(candidate, view, game)) setOffer(candidate);
+    }
   });
   useEffect(() => {
     let frame = 0;
@@ -338,16 +477,25 @@ export default function OfficialFinalsPanel({ view, zh, children }: {
         lookup.canFocus() && canReadOfficialDate(lookup.date)) revealOfficialLookupFeedback(lookup.trigger);
   }, [feedback, lookup]);
   const label = zh ? "在站内查看 NBA 官方终场比分" : "View final scores from NBA.com";
+  useEffect(() => {
+    const game = view.games.find(row => row.key === offer?.key);
+    if (offer && (!game || !canRecheckOfficialCard(offer, view, game))) {
+      // An invalid scope must not become eligible again merely by revisiting it.
+      const stale = offer;
+      queueMicrotask(() => setOffer(previous => previous === stale ? null : previous));
+    }
+  }, [offer, view, current]);
   const action: OfficialCardAction = game => {
     const date = easternCardDate(view, game, current);
     if (!date || !game.home.tricode || !game.away.tricode || game.home.tricode === game.away.tricode) return null;
     const text = zh ? "查找本站技术统计" : "Find box score";
     const selected = lookup?.game === game ? lookup : null;
-    return <><button id={returnScope + game.key} type="button" className="mt-2 me-8 inline-flex min-h-[44px] items-center rounded-md border border-accent/40 bg-accent/10 px-2 text-sm font-semibold text-accent hover:bg-accent/20 scroll-mt-[calc(5rem+env(safe-area-inset-top,0px))] sm:scroll-mb-[8px]"
+    return <><button id={returnScope + game.key} data-official-recheck-source type="button" className="mt-2 me-8 inline-flex min-h-[44px] items-center rounded-md border border-accent/40 bg-accent/10 px-2 text-sm font-semibold text-accent hover:bg-accent/20 scroll-mt-[calc(5rem+env(safe-area-inset-top,0px))] sm:scroll-mb-[8px]"
       aria-label={`${text} · ${game.away.name} · ${game.home.name}`}
       onBlur={() => selected?.abandonFocus()}
       onKeyDown={event => { if (event.key === "Escape" && selected) setSelection(null); }}
       onClick={event => {
+        cancelRecheck();
         if (!canReadOfficialDate(date)) return;
         const trigger = event.currentTarget;
         if (selected?.isBusy()) { setSelection(null); return; }
@@ -371,6 +519,8 @@ export default function OfficialFinalsPanel({ view, zh, children }: {
           : feedback.phase === "unverified" ? (zh ? "暂无法核对此场，上方可查看已核实终场。" : "This game could not be verified. Confirmed finals are above.")
           : (zh ? "已找到场次，请主动打开本场技术统计。" : "Game found. Open its box score to view statistics.")}
       </span>}
+      {offer && canRecheckOfficialCard(offer, view, game) &&
+        <OfficialRecheck offer={offer} view={view} card={game} zh={zh} dismiss={cancelRecheck} request={recheckRequest} />}
     </>;
   };
   return <CardLookupContext.Provider value={{ view, lookup }}>
@@ -378,7 +528,8 @@ export default function OfficialFinalsPanel({ view, zh, children }: {
       {dates.map(date => <OfficialDisclosure key={[view.date, view.timeZone, date, zh].join(":")}
         label={label} zh={zh} context={zh ? "美东 " + date : date + " ET"}
         external={lookup?.date === date ? lookup : null}
-        clearLookup={() => setSelection(previous => previous?.date === date ? null : previous)}
+        onManualRead={cancelRecheck}
+        clearLookup={() => { cancelRecheck(); setSelection(previous => previous?.date === date ? null : previous); }}
         failure={zh ? "暂时无法确认 NBA 官方终场。" : "NBA final scores could not be confirmed."}
         load={async (signal, reload) => {
           const [rows, value] = await Promise.all([
