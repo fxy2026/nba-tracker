@@ -1,6 +1,9 @@
 import type { EspnScoreboardView, EspnScoreGame } from "@/lib/espn-scoreboard";
 import type { NbaPublicFinal } from "@/lib/nba-public-finals";
 import { matchedEspnFinals } from "@/lib/partial-day-scoreboard";
+import { currentSeason } from "@/lib/constants";
+import { TEAM_META } from "@/lib/teams";
+import { createZonedCalendarDate } from "@/lib/zoned-calendar-date";
 
 type HistoryEntry = { key: string; url: string | null; index: number };
 type EntryNavigation = EventTarget & { currentEntry: HistoryEntry | null };
@@ -9,6 +12,7 @@ type EntryChange = Event & { navigationType: "push" | "replace" | "reload" | "tr
 type Card = {
   day: string; zone: string; dateET: string; key: string; sourceUrl: string | null;
   away: number; home: number; season: string; tipoff: string; awayScore: number; homeScore: number;
+  recheck: NbaPublicFinal | null;
 };
 // Keep each phase independently bounded; rendering and the history push can
 // finish separately. These limits never extend a phase already in progress.
@@ -21,6 +25,38 @@ const listeners = new Set<() => void>();
 export function subscribeToOfficialCardReturn(listener: () => void) {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
+}
+
+const easternDate = createZonedCalendarDate("America/New_York");
+const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && n <= 1000;
+
+/** Keep only verified matching facts. Neither extra response fields nor its
+ * mutable team and period objects survive the trip to the player page. */
+function copyRecheckIdentity(game: NbaPublicFinal): NbaPublicFinal | null {
+  const { nbaGameId, phase, season, gameDate, gameDateTimeUTC } = game;
+  if (typeof gameDateTimeUTC !== "string") return null;
+  const instant = Date.parse(gameDateTimeUTC);
+  if (phase !== "regular" || typeof nbaGameId !== "string" || !/^002\d{7}$/.test(nbaGameId) ||
+      !Number(nbaGameId.slice(5)) || !Number.isFinite(instant) ||
+      new Date(instant).toISOString().replace(".000Z", "Z") !== gameDateTimeUTC.replace(".000Z", "Z") ||
+      easternDate(gameDateTimeUTC) !== gameDate || season !== currentSeason(new Date(gameDate + "T12:00:00Z")) ||
+      season.slice(2, 4) !== nbaGameId.slice(3, 5)) return null;
+  const copySide = (team: NbaPublicFinal["home"]) => {
+    if (typeof team.tricode !== "string" || !Object.hasOwn(TEAM_META, team.tricode) || TEAM_META[team.tricode].teamId !== team.teamId || !count(team.score) ||
+        !Array.isArray(team.periodPoints) || team.periodPoints.length < 4 || team.periodPoints.length > 20) return null;
+    const periodPoints = [...team.periodPoints];
+    if (!periodPoints.every(count) || periodPoints.reduce((n, p) => n + p, 0) !== team.score) return null;
+    return { teamId: team.teamId, tricode: team.tricode, score: team.score, periodPoints };
+  };
+  const away = copySide(game.away), home = copySide(game.home);
+  if (!away || !home || away.teamId === home.teamId || away.score === home.score ||
+      away.periodPoints.length !== home.periodPoints.length) return null;
+  let margin = 0;
+  for (let i = 0; i < away.periodPoints.length - 1; i++) {
+    margin += home.periodPoints[i] - away.periodPoints[i];
+    if (i >= 3 && margin !== 0) return null;
+  }
+  return { nbaGameId, phase, season, gameDate, gameDateTimeUTC, away, home };
 }
 
 export function trackOfficialCardReturn(
@@ -38,7 +74,7 @@ export function trackOfficialCardReturn(
   const card: Card = {
     day: view.date, zone: view.timeZone, dateET: game.gameDate, key: original.key, sourceUrl: original.sourceUrl,
     away: game.away.teamId, home: game.home.teamId, season: game.season, tipoff: game.gameDateTimeUTC,
-    awayScore: game.away.score, homeScore: game.home.score,
+    awayScore: game.away.score, homeScore: game.home.score, recheck: copyRecheckIdentity(game),
   };
   // Do not retain the player URL after the initial push has been verified.
   let expected = target.href, visited: string | null = null;
@@ -124,7 +160,9 @@ export function trackOfficialCardReturn(
 
 /** Consume at most once. All current rows, including non-final duplicates,
  * participate in the same identity check as the original official lookup. */
-export function takeOfficialCardReturn(view: EspnScoreboardView, canReadDate: (date: string) => boolean) {
+export function takeOfficialCardReturn(
+  view: EspnScoreboardView, canReadDate: (date: string) => boolean, onRecheck?: (game: NbaPublicFinal) => void,
+) {
   if (!ready || view.state !== "ready") return null;
   const { card, expires, cancel } = ready;
   if (performance.now() >= expires) { cancel(); return null; }
@@ -135,6 +173,10 @@ export function takeOfficialCardReturn(view: EspnScoreboardView, canReadDate: (d
     phase: "regular", season: card.season, gameDateTimeUTC: card.tipoff, awayTeamId: card.away, homeTeamId: card.home,
   }]);
   const [game] = match.keys();
-  return game?.key === card.key && game.sourceUrl === card.sourceUrl && game.source === "espn" && game.status === "final" &&
-      game.away.score === card.awayScore && game.home.score === card.homeScore ? game.key : null;
+  if (game?.key !== card.key || game.sourceUrl !== card.sourceUrl || game.source !== "espn" || game.status !== "final" ||
+      game.away.score !== card.awayScore || game.home.score !== card.homeScore) return null;
+  if (card.recheck && onRecheck) {
+    try { onRecheck(card.recheck); } catch { /* Optional handoff cannot prevent the original focus restore. */ }
+  }
+  return game.key;
 }

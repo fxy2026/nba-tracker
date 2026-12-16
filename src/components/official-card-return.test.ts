@@ -218,3 +218,74 @@ it("discards a pending activation on user input even late in the slow interval",
   back();
   expect(takeOfficialCardReturn(view, inRange)).toBeNull();
 });
+
+it("hands off a minimal by-value official identity once, only after the exact trusted return", () => {
+  const snapshot = structuredClone(official);
+  const withExtras = Object.assign(snapshot, { source: { url: "omit" }, players: [{ name: "omit" }] });
+  Object.assign(snapshot.away, { players: [{ personId: 1 }] });
+  const view = scoreboard(), recheck = vi.fn();
+  trackOfficialCardReturn(view, view.games[0], withExtras, player);
+  snapshot.nbaGameId = "0022600362";
+  snapshot.away.periodPoints[0] = 99;
+  go(visit, "push");
+  expect(takeOfficialCardReturn(view, inRange, recheck)).toBeNull();
+  back();
+  expect(takeOfficialCardReturn(view, inRange, recheck)).toBe("espn:1");
+  expect(recheck).toHaveBeenCalledExactlyOnceWith(official);
+  expect(recheck.mock.calls[0][0]).not.toBe(official);
+  expect(recheck.mock.calls[0][0].away.periodPoints).not.toBe(official.away.periodPoints);
+  expect(takeOfficialCardReturn(view, inRange, recheck)).toBeNull();
+  expect(recheck).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["missing NBA ID", { nbaGameId: "" }],
+  ["wrong season", { season: "2025-26" }],
+  ["wrong phase", {}],
+  ["invalid quarterly sum", { home: { ...official.home, periodPoints: [33, 34, 34, 33] } }],
+  ["missing quarters", {}],
+  ["mismatched code and ID", { away: { ...official.away, tricode: "CHI" } }],
+] satisfies [string, Partial<NbaPublicFinal>][])("keeps the original focus path without a recheck for %s", (kind, patch) => {
+  const view = scoreboard(), recheck = vi.fn();
+  const candidate = { ...official, ...patch };
+  if (kind === "wrong phase") {
+    Object.defineProperty(candidate, "phase", { value: "playoffs", enumerable: true });
+  } else if (kind === "missing quarters") {
+    candidate.away = { ...candidate.away };
+    // Model malformed runtime data without widening the typed fixtures.
+    Object.defineProperty(candidate.away, "periodPoints", { value: undefined, enumerable: true });
+  }
+  trackOfficialCardReturn(view, view.games[0], candidate, player);
+  go(visit, "push");
+  back();
+  const current = scoreboard();
+  if (kind === "wrong season") current.games[0].seasonYear = 2026;
+  expect(takeOfficialCardReturn(current, inRange, recheck)).toBe("espn:1");
+  expect(recheck).not.toHaveBeenCalled();
+});
+
+it.each(["expired", "canceled", "duplicate", "swapped", "rescheduled", "different-score", "different-source"] as const)(
+  "does not hand off an official identity after %s", kind => {
+    arm();
+    back();
+    const current = scoreboard(), recheck = vi.fn(), card = current.games[0];
+    if (kind === "expired") vi.advanceTimersByTime(15000);
+    if (kind === "canceled") onInput?.({ isTrusted: true });
+    if (kind === "duplicate") current.games.push({ ...card, key: "espn:2", eventId: "2", status: "live" });
+    if (kind === "swapped") [card.away, card.home] = [card.home, card.away];
+    if (kind === "rescheduled") card.tipoffUTC = "2026-12-15T01:31:00Z";
+    if (kind === "different-score") card.home.score = 136;
+    if (kind === "different-source") card.sourceUrl = null;
+    expect(takeOfficialCardReturn(current, inRange, recheck)).toBeNull();
+    expect(recheck).not.toHaveBeenCalled();
+  },
+);
+
+it("preserves the consumed return value even if the optional handoff fails", () => {
+  arm();
+  back();
+  const recheck = vi.fn(() => { throw new Error("optional action unavailable"); });
+  expect(takeOfficialCardReturn(scoreboard(), inRange, recheck)).toBe("espn:1");
+  expect(takeOfficialCardReturn(scoreboard(), inRange, recheck)).toBeNull();
+  expect(recheck).toHaveBeenCalledTimes(1);
+});

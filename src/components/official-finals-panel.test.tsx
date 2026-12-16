@@ -4,6 +4,9 @@ import type { EspnScoreboardView, EspnScoreGame } from "@/lib/espn-scoreboard";
 import EspnScoreboard from "./EspnScoreboard";
 import { fetchOfficial, revealOfficialLookupFeedback, watchOfficialLookupReading, restoreLookupReading, captureLookupReading } from "./OfficialFinalsPanel";
 
+import { canRecheckOfficialCard, recheckTimerDelay } from "./OfficialFinalsPanel";
+import type { NbaPublicFinal } from "@/lib/nba-public-finals";
+
 const flags = vi.hoisted(() => ({ locale: "zh" }));
 vi.mock("./LocaleProvider", () => ({ useLocale: () => flags }));
 vi.mock("./TeamLogo", () => ({ default: () => null }));
@@ -237,4 +240,32 @@ it.each([1, 20, 45, 71])("preserves content below an unreadable trailing strip o
   const section = { querySelectorAll: () => [card], getBoundingClientRect: () => ({ bottom: bottom + 120 }) };
   const anchor = captureLookupReading(section as unknown as HTMLElement, 1600, top, 765);
   expect(anchor).toMatchObject({ card: section, edge: "bottom", top: bottom + 120 });
+});
+
+it.each(["valid", "score", "repeat live", "expired", "source", "zone"] as const)(
+  "requires the original fresh and unique ESPN card for a recheck (%s)", kind => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(kind === "expired" ? "2026-12-30T17:00:00Z" : "2026-12-15T14:00:00Z"));
+      const card = structuredClone(game), current = view([card]);
+      const final: NbaPublicFinal = {
+        nbaGameId: "0022600362", phase: "regular", season: "2026-27", gameDate: "2026-12-14",
+        gameDateTimeUTC: card.tipoffUTC,
+        away: { teamId: 1610612752, tricode: "NYK", score: 110, periodPoints: [25, 25, 30, 30] },
+        home: { teamId: 1610612745, tricode: "HOU", score: 102, periodPoints: [25, 25, 25, 27] },
+      };
+      const offer = { key: card.key, sourceUrl: card.sourceUrl, date: current.date, zone: current.timeZone, final, expires: 100 };
+      if (kind === "score") card.home.score = 103;
+      if (kind === "source") card.sourceUrl = null;
+      if (kind === "zone") current.timeZone = "UTC";
+      if (kind === "repeat live") current.games.push({ ...card, key: "espn:90002", eventId: "90002", status: "live" });
+      expect(canRecheckOfficialCard(offer, current, card)).toBe(kind === "valid");
+    } finally { vi.useRealTimers(); }
+  },
+);
+
+it("rearms an early expiry wake and expires exactly at or after the deadline", () => {
+  expect(recheckTimerDelay(30000, 29999.75)).toBe(1);
+  expect(recheckTimerDelay(30000, 30000)).toBe(0);
+  expect(recheckTimerDelay(30000, 75000)).toBe(0);
 });
