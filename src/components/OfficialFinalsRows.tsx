@@ -1,3 +1,4 @@
+import { useEffect, useRef, type ReactNode } from "react";
 import Link from "next/link";
 import type { NbaPublicBox, NbaPublicBoxSide } from "@/lib/nba-public-box";
 import { validateNbaPublicBoxMinutesDiscrepancy } from "@/lib/nba-public-box-minutes";
@@ -6,7 +7,8 @@ import type { OfficialFinalsDayView, OfficialFinalsGameView, OfficialFinalsPlaye
 import { currentSeason } from "@/lib/constants";
 import { TEAM_META } from "@/lib/teams";
 import { createZonedCalendarDate } from "@/lib/zoned-calendar-date";
-import { OfficialDisclosure, fetchOfficial } from "./OfficialFinalsPanel";
+import { matchOfficialFinalForCard } from "@/lib/official-finals-card-match";
+import { OfficialDisclosure, canReadOfficialDate, fetchOfficial, useOfficialCardLookup } from "./OfficialFinalsPanel";
 
 const et = createZonedCalendarDate("America/New_York");
 const dayUrl = (date: string) => "https://www.nba.com/games?date=" + date;
@@ -188,16 +190,51 @@ export function officialBox(value: unknown, selected: NbaPublicFinal, zone: stri
   </div>;
 }
 
+/** Scroll only the compact summary, even if the adjacent player table is already open. */
+export function focusOfficialBox(row: HTMLLIElement) {
+  const summary = row.querySelector<HTMLElement>("[data-official-box-summary]");
+  const target = row.querySelector<HTMLButtonElement>("[data-official-box-trigger]");
+  if (!summary || !target?.isConnected) return;
+  target.focus({ preventScroll: true });
+  summary.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+}
+
+function LocatedOfficialDay({ body, zh, children }: { body: OfficialFinalsDayView; zh: boolean; children: ReactNode }) {
+  const root = useRef<HTMLDivElement>(null);
+  const context = useOfficialCardLookup();
+  const lookup = context?.lookup?.date === body.date ? context.lookup : null;
+  const match = lookup && context && canReadOfficialDate(body.date)
+    ? matchOfficialFinalForCard(context.view, lookup.game, body.date, body.finals) : null;
+  useEffect(() => {
+    const region = root.current;
+    if (lookup && region && !region.closest("[hidden]")) lookup.report(match ? "found" : "unverified");
+    if (!match || !lookup || !region || !lookup.canFocus() || !lookup.trigger.isConnected ||
+        document.activeElement !== lookup.trigger || region.closest("[hidden]") || !canReadOfficialDate(body.date)) return;
+    const target = [...region.querySelectorAll<HTMLLIElement>("[data-official-game]")]
+      .find(row => row.dataset.officialGame === match);
+    if (!target) return;
+    lookup.abandonFocus();
+    focusOfficialBox(target);
+  }, [body.date, lookup, match]);
+  return <div ref={root} className="px-2 pb-2">
+    {lookup && !match && <p role="status" className="my-2 text-sm text-text-secondary">
+      {zh ? "暂无法核对此场，可查看下方已核实的终场。" : "This game could not be verified. The confirmed finals are below."}
+    </p>}
+    {children}
+  </div>;
+}
+
 export function officialDay(value: unknown, date: string, zone: string, zh: boolean, reloadDay?: () => void) {
   const body = value as OfficialFinalsDayView | null;
   if (body?.status !== "ready" || body.kind !== "day" || body.complete !== false || body.date !== date ||
       !validSource(body.source, dayUrl(date)) || !Array.isArray(body.finals) || !body.finals.length || body.finals.length > 100 ||
       !body.finals.every(game => validFinal(game, date, body.source.observedAt)) ||
       new Set(body.finals.map(game => game.nbaGameId)).size !== body.finals.length) return null;
-  return <div className="px-2 pb-2">
+  return <LocatedOfficialDay body={body} zh={zh}>
     <p className="mt-1 text-sm font-semibold">{zh ? "已核实的常规赛终场 · 可能不全" : "Verified regular-season scores · May be incomplete"}</p>
     <Receipt source={body.source} zone={zone} zh={zh} />
-    <ul className="mt-2 divide-y divide-border">{body.finals.map(game => <li className="py-3" key={game.nbaGameId}>
+    <ul className="mt-2 divide-y divide-border">{body.finals.map(game => <li className="py-3" key={game.nbaGameId} data-official-game={game.nbaGameId}>
+      <OfficialDisclosure boxSummary={<>
       <p className="text-xs leading-5 text-text-secondary">{localTime(game.gameDateTimeUTC, zone, zh)} · {zone}</p>
       <div className="my-2 grid gap-1 text-sm tabular-nums">
         {[game.away, game.home].map((team, index) => <div key={team.teamId} className="flex items-center gap-2">
@@ -207,9 +244,9 @@ export function officialDay(value: unknown, date: string, zone: string, zh: bool
           <strong className="text-lg">{team.score}</strong>
         </div>)}
       </div>
-      <OfficialDisclosure label={zh ? "本场技术统计" : "Box score"} context={game.away.tricode + " @ " + game.home.tricode} zh={zh}
+      </>} label={zh ? "本场技术统计" : "Box score"} context={game.away.tricode + " @ " + game.home.tricode} zh={zh}
         failure={zh ? "本场球员技术统计暂不可用，已保留核实的终场比分。" : "The box score is unavailable. The verified final remains visible."}
         load={async signal => officialBox(await fetchOfficial(new URLSearchParams({ date, gameId: game.nbaGameId }), signal), game, zone, zh, reloadDay)} />
     </li>)}</ul>
-  </div>;
+  </LocatedOfficialDay>;
 }

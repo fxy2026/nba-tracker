@@ -60,8 +60,8 @@ export default function EspnScoreboard({ view, supplemental = false, stale = fal
       ? (zh ? 'NBA 记录未覆盖当天全部比赛。下方为 ESPN 备用比分，可能与上方记录重叠；这些卡片的详情在 ESPN 打开。'
         : 'NBA records may not cover the full day. ESPN scores below may overlap with the NBA list; details for these cards open on ESPN.')
       : zh ? '下方卡片为 ESPN 备用比分。ESPN 详情链接在新窗口打开。' : 'Scores on the cards below are from ESPN. ESPN links open in a new tab.'}</p>
-    <OfficialFinalsPanel view={view} zh={zh} />
-    {view.games.length === 0 ? <p className="glass-tile p-4 text-sm text-text-secondary">{zh ? 'ESPN 在所选日期未列出比赛。' : 'ESPN lists no games on the selected date.'}</p> : <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+    <OfficialFinalsPanel view={view} zh={zh} key={`${view.date}:${view.timeZone}`}>{lookup =>
+    view.games.length === 0 ? <p className="glass-tile p-4 text-sm text-text-secondary">{zh ? 'ESPN 在所选日期未列出比赛。' : 'ESPN lists no games on the selected date.'}</p> : <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
       {view.games.map(game => <article key={game.key} className="glass-tile min-w-0 overflow-hidden p-4 [&_a]:scroll-mt-[calc(5rem+env(safe-area-inset-top,0px))] sm:[&_a]:scroll-mb-[8px]">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-text-secondary">
           <span>{game.seasonType === 1 ? (zh ? '季前赛' : 'Preseason') : game.seasonType === 3 ? (zh ? '季后赛' : 'Postseason') : (zh ? '常规赛' : 'Regular season')}</span>
@@ -72,8 +72,10 @@ export default function EspnScoreboard({ view, supplemental = false, stale = fal
           <ScoreTeam team={team} away={index === 0} zh={zh} />
           <span className="font-mono text-xl font-semibold tabular-nums">{team.score ?? '—'}</span>
         </div>)}
+        {lookup(game)}
         {game.sourceUrl && <a href={game.sourceUrl} aria-label={`${game.away.name} · ${game.home.name} · ${zh ? "在 ESPN 查看比赛" : "View game on ESPN"}`} target="_blank" rel="noopener noreferrer" className="mt-2 inline-flex min-h-11 items-center text-xs text-accent underline underline-offset-4">{zh ? '在 ESPN 查看比赛' : 'View game on ESPN'} ↗</a>}
       </article>)}
     </div>}
+    </OfficialFinalsPanel>
   </section>;
 }
