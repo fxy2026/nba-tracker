@@ -7,33 +7,63 @@ import { useLocale } from './LocaleProvider';
 import TeamLogo from './TeamLogo';
 import OfficialFinalsPanel from './OfficialFinalsPanel';
 import { TEAM_META } from '@/lib/teams';
+import { scoreTeamName } from '@/lib/score-team-presentation';
 
 function statusLabel(game: EspnScoreGame, zh: boolean, stale: boolean): string {
   if (stale && game.status === 'live') return zh ? '上次状态：进行中' : 'Last known: in progress';
   return ({ scheduled: zh ? '未开始' : 'Scheduled', live: zh ? '进行中' : 'Live', final: zh ? '已结束' : 'Final', postponed: zh ? '延期' : 'Postponed', canceled: zh ? '取消' : 'Canceled' })[game.status];
 }
+const contextWords = (value: string) =>
+  (value.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(' ');
+
+function hasOtherTeamContext(suffix: string, tricode: string) {
+  const words = ` ${contextWords(suffix)} `;
+  const normalized = suffix.normalize('NFKC');
+  return Object.values(TEAM_META).some(other => other.tricode !== tricode && (
+    // An English full name also contains the team's complete short name.
+    words.includes(` ${contextWords(other.name)} `) ||
+    words.includes(` ${contextWords(other.tricode)} `) ||
+    // Chinese team names need no whitespace between neighboring words.
+    normalized.includes(scoreTeamName(other.tricode, true))
+  ));
+}
+
 function ScoreTeam({ team, away, zh }: { team: EspnScoreTeam; away: boolean; zh: boolean }) {
   const side = away ? (zh ? '客' : 'away') : (zh ? '主' : 'home');
   // Only the ESPN team ID can supply the destination. The two codes are cross-checks.
   const code = typeof team.id === 'string' && Object.hasOwn(ESPN_TEAM_TRICODES, team.id)
     ? ESPN_TEAM_TRICODES[team.id] : null;
-  const known = code && code === team.tricode && code === espnAbbrToTricode(team.abbreviation) && Object.hasOwn(TEAM_META, code);
+  const verified = code && code === team.tricode && code === espnAbbrToTricode(team.abbreviation) && Object.hasOwn(TEAM_META, code)
+    ? TEAM_META[code] : null;
+  const name = verified ? scoreTeamName(verified.tricode, zh) : null;
+  const canonicalFullName = verified ? `${verified.city} ${verified.name}` : '';
+  // Keep context only after the canonical prefix and without an explicit
+  // reference to another team. This does not validate arbitrary suffix text.
+  const fullName = verified && team.name.startsWith(canonicalFullName + ' ') &&
+    !hasOtherTeamContext(team.name.slice(canonicalFullName.length), verified.tricode) ? team.name : canonicalFullName;
 
   return <div className="flex min-w-0 items-center gap-2">
-    {known ? (
+    {verified ? (
       <Link
-        href={`/team/${code}`}
+        href={`/team/${verified.tricode}`}
         prefetch={false}
-        aria-label={`${code} · ${team.name} · ${zh ? `查看${side}队资料` : `View ${side} team`}`}
+        aria-label={`${verified.tricode} · ${fullName} · ${zh ? `${name} · 查看${side}队资料` : `View ${side} team`}`}
         className="inline-flex min-h-[44px] min-w-[44px] items-center gap-2 rounded-lg text-accent hover:text-accent-hover focus-visible:bg-accent/10"
       >
-        <TeamLogo teamId={TEAM_META[code].teamId} tricode={code} size={28} />
-        <span className="min-w-0 truncate text-sm font-semibold underline underline-offset-2" title={team.name}>{code}</span>
+        {/* The visible code already covers TeamLogo's text fallback. Keep
+            the decorative slot the same size for load success and failure. */}
+        <div aria-hidden="true" className="size-[28px] shrink-0 [&>div]:hidden [&>img]:text-transparent">
+          <TeamLogo teamId={verified.teamId} tricode={verified.tricode} size={28} />
+        </div>
+        <span className="flex min-w-0 flex-wrap items-baseline gap-x-2" title={fullName}>
+          <span className="min-w-0 text-sm font-semibold underline underline-offset-2 [overflow-wrap:anywhere]">{name}</span>
+          <span className="whitespace-nowrap font-mono text-xs">{verified.tricode}</span>
+        </span>
       </Link>
     ) : (
       <span className="min-w-0 truncate text-sm font-semibold" title={team.name}>{team.abbreviation}</span>
     )}
-    <span className="shrink-0 text-[10px] text-text-secondary">{side}</span>
+    <span aria-hidden={verified ? true : undefined} className="shrink-0 text-[10px] text-text-secondary">{side}</span>
   </div>;
 }
 

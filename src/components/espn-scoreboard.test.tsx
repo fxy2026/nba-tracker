@@ -128,3 +128,62 @@ it.each(['zh', 'en'] as const)('does not add entries to a missing or empty suppl
   expect(html).toContain(locale === 'zh' ? '已确认的 NBA 记录仍可查看' : 'Confirmed NBA records remain visible');
   expect(html).not.toContain('href=');
 });
+
+it.each([
+  ['zh', '森林狼', '凯尔特人', '客队', '主队'],
+  ['en', 'Timberwolves', 'Celtics', 'away team', 'home team'],
+])('shows verified short names and codes independently of provider labels (%s)', (locale, away, home, awaySide, homeSide) => {
+  state.locale = locale;
+  const view = fixture();
+  Object.assign(view.games[0].away, {
+    id: '16', abbreviation: 'MIN', tricode: 'MIN', name: 'Minnesota Timberwolves ' + 'LongSuffix'.repeat(6),
+  });
+  Object.assign(view.games[0].home, { id: '2', abbreviation: 'BOS', tricode: 'BOS', name: 'Los Angeles Lakers' });
+  const html = renderToStaticMarkup(<EspnScoreboard view={view} />);
+  const teams = Array.from(html.matchAll(/<a\b([^>]*)>(.*?)<\/a>/g))
+    .filter(([, attributes]) => attributes.includes('href="/team/'));
+  expect(teams).toHaveLength(2);
+  for (const [i, [code, localized, side]] of [['MIN', away, awaySide], ['BOS', home, homeSide]].entries()) {
+    const [, attributes, content] = teams[i];
+    expect(attributes).toContain(`href="/team/${code}"`);
+    expect(attributes).toMatch(new RegExp(`aria-label="[^"]*${localized}[^"]*${side}`));
+    expect(content).toContain(`>${localized}<`);
+    expect(content).toContain(`>${code}<`);
+    const text = content.replace(/<[^>]*>/g, '');
+    expect(text).not.toContain('LongSuffix');
+    expect(text).not.toContain('Lakers');
+    expect(attributes).not.toContain('Lakers');
+  }
+});
+
+it.each(['zh', 'en'])('drops explicit other-team suffixes from the title and accessible name in %s', locale => {
+  state.locale = locale;
+  for (const suffix of ['Los Angeles Lakers', 'lAkErS!', '(ｌａｌ)', '联赛：湖人队', 'trail—blazers']) {
+    const view = fixture();
+    Object.assign(view.games[0].away, {
+      id: '16', abbreviation: 'MIN', tricode: 'MIN', name: `Minnesota Timberwolves ${suffix}`,
+    });
+    Object.assign(view.games[0].home, { id: '13', abbreviation: 'LAL', tricode: 'LAL', name: 'Los Angeles Lakers' });
+    const html = renderToStaticMarkup(<EspnScoreboard view={view} />);
+    const away = Array.from(html.matchAll(/<a\b([^>]*)>(.*?)<\/a>/g))
+      .find(([, attributes]) => attributes.includes('href="/team/MIN"'));
+    expect(away, suffix).toBeDefined();
+    const [, attributes, content] = away!;
+    expect(attributes, suffix).toContain(locale === 'zh'
+      ? 'aria-label="MIN · Minnesota Timberwolves · 森林狼 · 查看客队资料"'
+      : 'aria-label="MIN · Minnesota Timberwolves · View away team"');
+    expect(content, suffix).toContain('title="Minnesota Timberwolves"');
+    expect(content, suffix).toContain(locale === 'zh' ? '>森林狼<' : '>Timberwolves<');
+    expect(content, suffix).toContain('>MIN<');
+    expect(html).toContain('href="/team/LAL"');
+  }
+});
+
+it('keeps non-conflicting supplier context without interpreting team-code substrings as words', () => {
+  const view = fixture();
+  const context = 'Utah Jazz Touring Exhibit LALala PORtrait Long name';
+  view.games[0].away.name = context;
+  const html = renderToStaticMarkup(<EspnScoreboard view={view} />);
+  expect(html).toContain(`aria-label="UTA · ${context} · 爵士 · 查看客队资料"`);
+  expect(html).toContain(`title="${context}"`);
+});
