@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, useMemo, useCallback } from "react";
+import { flushSync } from "react-dom";
 import { useRouter } from "next/navigation";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useLocale } from "@/components/LocaleProvider";
@@ -20,6 +21,9 @@ interface DateNavProps {
 // tz-dependent "today" highlight stays absent until hydration (avoids a mismatch).
 const NO_TODAY = "";
 
+function centerDay(row: HTMLDivElement, day: HTMLElement) {
+  row.scrollLeft = day.offsetLeft - (row.clientWidth - day.offsetWidth) / 2;
+}
 
 export default function DateNav({ selectedDate, onDateChange, timeZone, todayDate }: DateNavProps) {
   const { t, locale } = useLocale();
@@ -47,9 +51,15 @@ export default function DateNav({ selectedDate, onDateChange, timeZone, todayDat
     return timeZone ? `${isZh ? "日期时区" : "Date timezone"}: ${timeZone} (${short ?? timeZone})` : short ? `${t.dateNav.localTimeZone} ${short}` : t.dateNav.localTimeZone;
   })();
 
-  const navigate = useCallback((date: string) => {
+  const pendingArrowFocus = useRef<{ date: string; timeZone?: string; source: HTMLButtonElement } | null>(null);
+  const navigate = useCallback((date: string, source?: HTMLButtonElement) => {
+    pendingArrowFocus.current = source ? { date, timeZone, source } : null;
     if (onDateChange) {
-      onDateChange(date);
+      // Commit this date-grid keyboard selection and its focus before
+      // starting the route transition. The next native button activation
+      // must not land on the old day while the route is still committing.
+      if (source) flushSync(() => onDateChange(date));
+      else onDateChange(date);
     }
     // Update URL without full page reload — shallow push
     router.push(homeDateUrl(date, timeZone), { scroll: false });
@@ -65,20 +75,46 @@ export default function DateNav({ selectedDate, onDateChange, timeZone, todayDat
         if (e.target.isContentEditable || e.target.closest('[role="dialog"], [role="combobox"], [role="slider"]')) return;
         if (e.target.closest('button, a') && !navRef.current?.contains(e.target)) return;
       }
-      if (e.key === "ArrowLeft") { e.preventDefault(); navigate(offsetCalendarDate(selectedDate, -1)); }
-      if (e.key === "ArrowRight") { e.preventDefault(); navigate(offsetCalendarDate(selectedDate, 1)); }
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      e.preventDefault();
+      const source = e.isTrusted && e.target instanceof HTMLButtonElement &&
+        e.target.hasAttribute("data-date-nav-day") && navRef.current?.contains(e.target) &&
+        e.target.ownerDocument.activeElement === e.target ? e.target : undefined;
+      navigate(offsetCalendarDate(selectedDate, e.key === "ArrowLeft" ? -1 : 1), source);
     };
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
   }, [selectedDate, navigate]);
 
   const daysRef = useRef<HTMLDivElement>(null);
-  // Center the active day within this scroller only; do not scroll the page.
+  const attachDaysRow = useCallback((row: HTMLDivElement | null) => {
+    daysRef.current = row;
+    if (!row) return;
+    // Callback refs run after React has committed the new date buttons.
+    const pending = pendingArrowFocus.current;
+    pendingArrowFocus.current = null;
+    if (!pending || pending.date !== selectedDate || pending.timeZone !== timeZone) return;
+    const doc = row.ownerDocument;
+    // A chip at the old edge can disappear when the new window commits.
+    const ownsFocus = doc.activeElement === pending.source || (!pending.source.isConnected && doc.activeElement === doc.body);
+    if (!ownsFocus || doc.hidden) return;
+    const selected = row.querySelector<HTMLButtonElement>('[aria-current="date"]');
+    if (!selected) return;
+    selected.focus({ preventScroll: true });
+    centerDay(row, selected);
+  }, [selectedDate, timeZone]);
+
+  // Center within this scroller only. A Tab-focused day can be different
+  // from the selected day; keep it readable even if the row changes width.
   useEffect(() => {
     const row = daysRef.current;
     const selected = row?.querySelector<HTMLElement>('[aria-current="date"]');
     if (!row || !selected) return;
-    const center = () => { row.scrollLeft = selected.offsetLeft - (row.clientWidth - selected.offsetWidth) / 2; };
+    const center = () => {
+      const focused = row.ownerDocument?.activeElement;
+      centerDay(row, focused && focused instanceof HTMLElement && row.contains(focused) &&
+        focused.matches("button[data-date-nav-day]:focus-visible") ? focused : selected);
+    };
     center();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(center);
     observer?.observe(row);
@@ -116,6 +152,7 @@ export default function DateNav({ selectedDate, onDateChange, timeZone, todayDat
       className="sticky site-sticky-offset z-30 flex items-center justify-center gap-0 sm:gap-1 -mx-4 px-1 sm:px-4 py-2 bg-bg-primary border-b border-border/60"
       role="navigation"
       aria-label={isZh ? "日期导航" : "Date navigation"}
+      onPointerDownCapture={() => { pendingArrowFocus.current = null; }}
     >
       <button
         onClick={() => navigate(prevDate)}
@@ -125,18 +162,27 @@ export default function DateNav({ selectedDate, onDateChange, timeZone, todayDat
         <ChevronLeft size={20} />
       </button>
 
-      <div ref={daysRef} className="relative flex flex-1 sm:flex-initial min-w-0 gap-1 overflow-x-auto overscroll-x-contain scrollbar-hide scroll-snap-x">
+      <div ref={attachDaysRow} className="relative flex flex-1 sm:flex-initial min-w-0 gap-1 overflow-x-auto overscroll-x-contain scrollbar-hide scroll-snap-x"
+        onBlurCapture={() => { pendingArrowFocus.current = null; }}
+        onWheelCapture={() => { pendingArrowFocus.current = null; }}
+        onFocus={event => {
+          if (event.target instanceof HTMLElement && event.target.matches("button[data-date-nav-day]:focus-visible")) {
+            centerDay(event.currentTarget, event.target);
+          }
+        }}
+      >
         {days.map((day) => {
           const isSelected = day.date === selectedDate;
           const isToday = day.date === today;
           return (
             <button
               key={day.date}
+              data-date-nav-day
               onClick={() => navigate(day.date)}
               aria-current={isSelected ? "date" : undefined}
-              className={`flex flex-col items-center shrink-0 w-14 sm:w-auto px-1 sm:px-3 py-2 rounded-lg text-xs font-medium transition-all min-h-11 min-w-[56px] cursor-pointer relative ${
+              className={`flex flex-col items-center shrink-0 w-14 sm:w-auto px-1 sm:px-3 py-2 rounded-lg text-xs font-medium transition-colors min-h-11 min-w-[56px] cursor-pointer relative focus-visible:outline-offset-[-3px]! ${
                 isSelected
-                  ? "bg-accent-gradient text-white shadow-md shadow-accent/30"
+                  ? "bg-accent-gradient text-white shadow-md shadow-accent/30 focus-visible:outline-white!"
                   : isToday
                   ? "bg-accent/10 text-accent hover:bg-accent/20"
                   : "text-text-secondary hover:text-text-primary hover:bg-bg-hover"

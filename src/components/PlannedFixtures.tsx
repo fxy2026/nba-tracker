@@ -23,10 +23,13 @@ export function PlannedSnapshotNote({ timeZone }: { timeZone: string }) {
 }
 
 /** Fixture-only presentation: deliberately no GameCard, score, live badge or /game link. */
-export function PlannedFixtureSection({ view, compact = false }: { view: PlannedFixtureView; compact?: boolean }) {
+export function PlannedFixtureSection({ view, compact = false, onDateNavigate }: {
+  view: PlannedFixtureView; compact?: boolean; onDateNavigate?: (date: string, zone?: string) => void;
+}) {
   const { locale } = useLocale();
   const isZh = locale === 'zh';
   if (view.state !== 'snapshot') return null;
+  const nextDate = view.nextAvailableDate;
   return <section aria-label={isZh ? '已公布的计划赛程' : 'Published planned fixtures'} className="glass-tile min-w-0 overflow-hidden my-4">
     <div className="px-4 pt-4 pb-2">
       <h2 className="flex items-center gap-2 text-sm font-semibold mb-2"><CalendarClock size={16} className="text-accent shrink-0" />{isZh ? '2026-27 计划赛程' : '2026-27 planned schedule'}</h2>
@@ -47,8 +50,9 @@ export function PlannedFixtureSection({ view, compact = false }: { view: Planned
       </li>)}
     </ul> : <div className="px-4 pb-4 text-sm text-text-secondary">
       <p>{isZh ? '此版本在所选日期没有已分配的常规赛。' : 'No assigned regular-season fixtures for this date in the snapshot.'}</p>
-      {view.nextAvailableDate && <Link prefetch={false} href={homeDateUrl(view.nextAvailableDate, view.timeZone)} className="mt-2 inline-flex min-h-[44px] max-w-full flex-wrap items-center gap-2 rounded-lg border border-border px-3 text-accent">
-        {isZh ? '查看下一比赛日' : 'Next published date'} {view.nextAvailableDate}<ArrowRight size={14} />
+      {nextDate && <Link prefetch={false} href={homeDateUrl(nextDate, view.timeZone)}
+        onNavigate={onDateNavigate ? () => onDateNavigate(nextDate, view.timeZone) : undefined} className="mt-2 inline-flex min-h-[44px] max-w-full flex-wrap items-center gap-2 rounded-lg border border-border px-3 text-accent">
+        {isZh ? '查看下一比赛日' : 'Next published date'} {nextDate}<ArrowRight size={14} />
       </Link>}
     </div>}
   </section>;

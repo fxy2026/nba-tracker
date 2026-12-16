@@ -398,6 +398,7 @@ export class GameFocusGrid extends Component<GridFocusProps> {
 
 interface GamesListProps {
   selectedDate: string;
+  onDateNavigate?: (date: string, zone?: string) => void;
   timeZone?: string;
   initialGames?: ScheduleGame[];
   initialLiveObservations?: LiveObservations;
@@ -409,7 +410,7 @@ interface GamesListProps {
   isToday: boolean;
 }
 
-export default function GamesList({ selectedDate, initialGames, initialLiveObservations, isToday, timeZone, readyToFetch = true }: GamesListProps) {
+export default function GamesList({ selectedDate, initialGames, initialLiveObservations, isToday, timeZone, readyToFetch = true, onDateNavigate }: GamesListProps) {
   const { t, locale } = useLocale();
   const isZh = locale === "zh";
   // Keep implicit-local identity stable across SSR/hydration. Resolve the actual
@@ -877,7 +878,7 @@ export default function GamesList({ selectedDate, initialGames, initialLiveObser
       ) : espn?.state === "ready" ? (
         <EspnScoreboard view={espn} stale={espnDisplayStale} />
       ) : hasMatchingResults && planned?.state === "snapshot" ? (
-        <PlannedFixtureSection view={planned} />
+        <PlannedFixtureSection view={planned} onDateNavigate={onDateNavigate} />
       ) : pollNba ? (
         <p role="status" className="py-12 text-center text-sm text-text-secondary">
           {isZh ? "比分仍在核验，暂无法确认。" : "Scores are still being checked and are not yet confirmed."}
@@ -890,7 +891,7 @@ export default function GamesList({ selectedDate, initialGames, initialLiveObser
             <path d="M10,40 Q40,15 70,40" fill="none" stroke="currentColor" strokeWidth="1.5" />
             <path d="M10,40 Q40,65 70,40" fill="none" stroke="currentColor" strokeWidth="1.5" />
           </svg>
-          <ScheduleEmptyNavigation timeZone={timeZone} date={selectedDate} navigation={hasMatchingResults ? navigation : null} isZh={isZh} />
+          <ScheduleEmptyNavigation timeZone={timeZone} date={selectedDate} navigation={hasMatchingResults ? navigation : null} isZh={isZh} onDateNavigate={onDateNavigate} />
           {(() => {
             const facts = [
               "Wilt Chamberlain scored 100 points in a single game on March 2, 1962.",
@@ -919,7 +920,8 @@ export default function GamesList({ selectedDate, initialGames, initialLiveObser
             <div className="mt-6 w-full max-w-lg">
               <p className="text-xs text-text-secondary uppercase font-medium mb-3 text-center">{isZh ? "更多浏览方式" : "More ways to explore"}</p>
               <div className="grid grid-cols-2 gap-3">
-                <Link href={homeDateUrl(offsetCalendarDate(selectedDate,-1), timeZone)} className="flex flex-col items-center gap-1.5 p-4 glass-tile hover:border-accent/50 transition-colors">
+                <Link href={homeDateUrl(offsetCalendarDate(selectedDate,-1), timeZone)}
+                  onNavigate={onDateNavigate ? () => onDateNavigate(offsetCalendarDate(selectedDate, -1), timeZone) : undefined} className="flex flex-col items-center gap-1.5 p-4 glass-tile hover:border-accent/50 transition-colors">
                   <span className="text-sm font-medium text-text-primary">{t.home.browseRecent}</span>
                   <span className="text-[10px] text-text-secondary">{isZh ? "前一天的比赛" : "Previous day’s games"}</span>
                 </Link>

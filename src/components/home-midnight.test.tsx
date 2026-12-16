@@ -229,3 +229,72 @@ it("replaces the old zone timer on navigation and removes all work on unmount", 
   vi.advanceTimersByTime(48 * 60 * 60 * 1000);
   expect(calls).toHaveLength(count); expect(runtime.lateSetters).toBe(0);
 });
+
+it("ignores an older self-issued route echo without repeating a day query", () => {
+  navigate("date=2025-12-25&tz=America%2FNew_York");
+  clickDate("2025-12-26"); clickDate("2025-12-27"); clickDate("2025-12-28");
+  navigate("date=2025-12-26&tz=America%2FNew_York");
+  expect(games().selectedDate).toBe("2025-12-28");
+  clickDate("2025-12-29");
+  navigate("date=2025-12-27&tz=America%2FNew_York");
+  expect(games().selectedDate).toBe("2025-12-29");
+  navigate("date=2025-12-29&tz=America%2FNew_York");
+  expect(games().selectedDate).toBe("2025-12-29");
+  expect(calls.map(({url}) => new URL(url, "https://fixture.invalid").searchParams.get("date")))
+    .toEqual(["2025-12-25", "2025-12-26", "2025-12-27", "2025-12-28", "2025-12-29"]);
+});
+
+it("honors real history restoration even if the destination is a superseded self-issued date", () => {
+  navigate("date=2025-12-25");
+  clickDate("2025-12-26"); clickDate("2025-12-27"); clickDate("2025-12-28");
+  navigate("date=2025-12-26");
+  expect(games().selectedDate).toBe("2025-12-28");
+  browser.dispatchEvent(new Event("popstate"));
+  navigate("date=2025-12-27");
+  expect(games().selectedDate).toBe("2025-12-27");
+  browser.dispatchEvent(new Event("popstate"));
+  navigate("date=2025-12-26");
+  expect(games().selectedDate).toBe("2025-12-26");
+  expect(runtime.push).not.toHaveBeenCalled();
+});
+
+it("accepts a different explicit date or timezone rather than suppressing arbitrary URLs", () => {
+  navigate("date=2025-12-25&tz=America%2FNew_York");
+  clickDate("2025-12-26"); clickDate("2025-12-27");
+  navigate("date=2025-12-26&tz=Asia%2FShanghai");
+  expect(games().selectedDate).toBe("2025-12-26");
+  expect(games().timeZone).toBe("Asia/Shanghai");
+  clickDate("2025-12-27"); clickDate("2025-12-28");
+  navigate("date=2025-12-24&tz=Asia%2FShanghai");
+  expect(games().selectedDate).toBe("2025-12-24");
+});
+
+
+it("accepts the existing date link even before a previous arrow route commits, then rejects its late echo", () => {
+  navigate("date=2025-12-25&tz=America%2FNew_York");
+  clickDate("2025-12-26");
+  (games().onDateNavigate as (day: string, zone: string) => void)("2025-12-25", "America/New_York");
+  render();
+  expect(games().selectedDate).toBe("2025-12-25");
+  navigate("date=2025-12-26&tz=America%2FNew_York");
+  expect(games().selectedDate).toBe("2025-12-25");
+  navigate("date=2025-12-25&tz=America%2FNew_York");
+  clickDate("2025-12-27");
+  navigate("date=2025-12-27&tz=America%2FNew_York");
+  expect(games().selectedDate).toBe("2025-12-27");
+  expect(calls.map(({url}) => new URL(url, "https://fixture.invalid").searchParams.get("date")))
+    .toEqual(["2025-12-25", "2025-12-26", "2025-12-25", "2025-12-27"]);
+  expect(runtime.push).not.toHaveBeenCalled();
+});
+
+it("does not request a planned link under the old device zone before the explicit URL commits", () => {
+  navigate("date=2025-12-25");
+  clickDate("2025-12-26");
+  (games().onDateNavigate as (day: string, zone: string) => void)("2025-12-30", "America/New_York");
+  render();
+  expect(games().selectedDate).toBe("2025-12-26");
+  navigate("date=2025-12-30&tz=America%2FNew_York");
+  expect(games().selectedDate).toBe("2025-12-30");
+  expect(calls.map(({url}) => new URL(url, "https://fixture.invalid").searchParams.get("tz")))
+    .toEqual(["Asia/Shanghai", "Asia/Shanghai", "America/New_York"]);
+});
