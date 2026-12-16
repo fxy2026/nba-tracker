@@ -321,9 +321,85 @@ export function canRecheckOfficialCard(offer: RecheckIdentity, view: EspnScorebo
     matchOfficialFinalForCard(view, card, offer.final.gameDate, [offer.final]) === offer.final.nbaGameId;
 }
 
-function OfficialRecheck({ offer, view, card, zh, dismiss, request }: {
+function officialRecheckFocusShift(source: HTMLButtonElement, ring: number) {
+  const doc = source.ownerDocument, host = doc.defaultView;
+  if (!host || doc.hidden || !source.isConnected || source.disabled ||
+      source.closest('[hidden],[inert],[aria-hidden="true"],[aria-disabled="true"]') ||
+      host.getComputedStyle(source).visibility !== "visible") return null;
+
+  const visual = host.visualViewport, offset = visual?.offsetTop ?? 0;
+  const css = host.getComputedStyle(doc.documentElement);
+  const header = doc.querySelector('nav.safe-area-top')?.getBoundingClientRect();
+  const dates = doc.querySelector('main .site-sticky-offset')?.getBoundingClientRect();
+  const mobile = doc.querySelector('nav.safe-area-bottom')?.getBoundingClientRect();
+  const topBase = Math.max(offset + (parseFloat(css.scrollPaddingTop) || 0), header?.height ? header.bottom : 0);
+  const top = Math.max(topBase, stickyDateBandBottom(doc),
+    dates?.height && dates.top <= topBase ? dates.bottom : 0);
+  const bottom = Math.min(offset + (visual?.height ?? host.innerHeight) - (parseFloat(css.scrollPaddingBottom) || 0),
+    mobile?.height ? mobile.top : Infinity);
+  const box = source.getBoundingClientRect();
+  const left = visual?.offsetLeft ?? 0, right = left + (visual?.width ?? host.innerWidth);
+  const scrollMax = (doc.scrollingElement?.scrollHeight ?? host.innerHeight) - host.innerHeight;
+  if (!(box.height > 0 && box.width > 0) || box.height + 2 * ring > bottom - top ||
+      box.left < left + ring || box.right > right - ring) return null;
+  const shift = box.top < top + ring ? Math.floor(box.top - top - ring)
+    : box.bottom > bottom - ring ? Math.ceil(box.bottom - bottom + ring) : 0;
+  return shift && (host.scrollY + shift < 0 || host.scrollY + shift > scrollMax) ? null : shift;
+}
+
+export function restoreOfficialRecheckKeyboardFocus(source: HTMLButtonElement, schedule = (check: () => void) => check()) {
+  const doc = source.ownerDocument, host = doc.defaultView;
+  // The site focus ring extends 6px from the border. Check that at least
+  // this footprint fits before focusing, then read the actual focused ring.
+  if (!host || officialRecheckFocusShift(source, 6) === null) return false;
+  source.focus({ preventScroll: true });
+  if (doc.activeElement !== source) return false;
+  schedule(() => {
+    if (!source.isConnected || doc.activeElement !== source || doc.hidden) return;
+    const style = host.getComputedStyle(source);
+    const ring = (parseFloat(style.outlineWidth) || 0) + (parseFloat(style.outlineOffset) || 0);
+    const shift = officialRecheckFocusShift(source, Math.max(6, ring));
+    if (shift) host.scrollBy({ top: shift, behavior: "instant" });
+  });
+  return true;
+}
+
+export function isReturnedRecheckEnterRepeat(
+  returnedEnter: HTMLButtonElement | null, event: Pick<KeyboardEvent, "target" | "key" | "repeat" | "isTrusted">,
+) {
+  return returnedEnter !== null && event.target === returnedEnter && event.key === "Enter" && event.repeat && event.isTrusted;
+}
+
+function afterRecheckLayout(source: HTMLButtonElement, check: () => void, isClosingKeyRepeat: (event: KeyboardEvent) => boolean) {
+  const host = source.ownerDocument.defaultView;
+  if (!host) return null;
+  const controller = new AbortController();
+  let frame = 0;
+  const stop = () => {
+    controller.abort();
+    host.cancelAnimationFrame(frame);
+  };
+  const options = { capture: true, passive: true, signal: controller.signal };
+  const userInput = (event: Event) => { if (event.isTrusted) stop(); };
+  host.addEventListener("keydown", event => {
+    // This same held Enter will be consumed at the returned button. It is
+    // not new reading intent, even if it arrives before either layout frame.
+    if (!isClosingKeyRepeat(event)) userInput(event);
+  }, options);
+  for (const type of ["wheel", "pointerdown", "touchmove", "pagehide"]) host.addEventListener(type, userInput, options);
+  source.addEventListener("blur", stop, options);
+  // Give the browser a layout/paint opportunity to settle any native
+  // scroll anchoring caused by removing the results, then correct only once.
+  frame = host.requestAnimationFrame(() => {
+    frame = host.requestAnimationFrame(() => { stop(); check(); });
+  });
+  return stop;
+}
+
+function OfficialRecheck({ offer, view, card, zh, dismiss, request, returnFocus }: {
   offer: RecheckOffer; view: EspnScoreboardView; card: EspnScoreGame; zh: boolean; dismiss: () => void;
   request: RefObject<AbortController | null>;
+  returnFocus: (source: HTMLButtonElement, enter: boolean) => void;
 }) {
   const id = useId();
   const action = useRef(false);
@@ -332,10 +408,14 @@ function OfficialRecheck({ offer, view, card, zh, dismiss, request }: {
   const [state, setState] = useState<{ phase: "idle" | "busy" | "failed" } | { phase: "ready"; rows: ReactNode }>({ phase: "idle" });
   const close = useEffectEvent(() => { if (surface.current) cancelFrom(surface.current); else dismiss(); });
   useEffect(() => () => anchor?.stop(), [anchor]);
-  function cancelFrom(target: HTMLElement) {
+  function cancelFrom(target: HTMLElement, keyboard = false, enter = false) {
     const source = target.closest("article")?.querySelector<HTMLButtonElement>("button[data-official-recheck-source]");
-    const focused = target.ownerDocument.activeElement;
-    if (target.contains(focused) && source?.isConnected) {
+    const doc = target.ownerDocument, focused = doc.activeElement;
+    const keyboardReturn = keyboard && source?.isConnected && target.contains(focused) && !doc.hidden &&
+      canRecheckOfficialCard(offer, view, card);
+    // Keep the prior pointer/non-interactive dismissal behavior. Only a
+    // trusted keyboard exit may recover a source beyond the readable area.
+    if (!keyboard && target.contains(focused) && source?.isConnected) {
       const host = target.ownerDocument.defaultView;
       const rect = source.getBoundingClientRect();
       const offset = host?.visualViewport?.offsetTop ?? 0;
@@ -347,7 +427,10 @@ function OfficialRecheck({ offer, view, card, zh, dismiss, request }: {
     }
     request.current?.abort();
     anchor?.stop();
-    dismiss();
+    if (keyboardReturn && source) {
+      flushSync(dismiss);
+      if (doc.activeElement === doc.body || doc.activeElement === focused) returnFocus(source, enter);
+    } else dismiss();
   }
   useEffect(() => {
     let timer: number;
@@ -373,8 +456,8 @@ function OfficialRecheck({ offer, view, card, zh, dismiss, request }: {
     };
   }, [offer, request]);
 
-  async function activate(trigger: HTMLButtonElement) {
-    if (action.current) { cancelFrom(trigger); return; }
+  async function activate(trigger: HTMLButtonElement, keyboard: boolean) {
+    if (action.current) { cancelFrom(trigger, keyboard); return; }
     if (performance.now() >= offer.expires || !canRecheckOfficialCard(offer, view, card)) { cancelFrom(trigger); return; }
     action.current = true;
     const reading = watchOfficialLookupReading(window);
@@ -409,10 +492,19 @@ function OfficialRecheck({ offer, view, card, zh, dismiss, request }: {
 
   const label = zh ? "重查本场技术统计" : "Recheck this box score";
   return <LookupReadingBoundary lookup={anchor} change={state.phase}><div ref={surface} className="my-8 min-w-0" onKeyDown={event => {
-    if (event.key === "Escape") { event.stopPropagation(); cancelFrom(event.currentTarget); }
+    if (event.key === "Escape") { event.stopPropagation(); cancelFrom(event.currentTarget, event.nativeEvent.isTrusted); }
   }}>
     <button data-official-recheck type="button" className="min-h-11 rounded-md border border-accent/40 px-2 text-sm font-semibold text-accent focus-visible:bg-accent/10"
-      aria-expanded={state.phase !== "idle"} aria-controls={id} onClick={event => void activate(event.currentTarget)}>
+      aria-expanded={state.phase !== "idle"} aria-controls={id}
+      onKeyDown={event => {
+        if (event.key === "Enter" && action.current && event.nativeEvent.isTrusted && !event.nativeEvent.isComposing) {
+          // Handle this specific closing key before the browser turns it
+          // into a click (which is indistinguishable from Space or AT).
+          event.preventDefault();
+          cancelFrom(event.currentTarget, true, true);
+        }
+      }}
+      onClick={event => void activate(event.currentTarget, event.nativeEvent.isTrusted && event.detail === 0)}>
       {state.phase === "busy" ? (zh ? "取消重查" : "Cancel recheck")
         : state.phase !== "idle" ? (zh ? "关闭重查" : "Close recheck") : label}
     </button>
@@ -456,6 +548,23 @@ export default function OfficialFinalsPanel({ view, zh, children }: {
   const [offer, setOffer] = useState<RecheckOffer | null>(null);
   const [lateReturn, setLateReturn] = useState<LateOfficialCardReturn | null>(null);
   const recheckRequest = useRef<AbortController | null>(null);
+  const pendingReturn = useRef<(() => void) | null>(null);
+  const returnedEnter = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => () => {
+    pendingReturn.current?.();
+    pendingReturn.current = null;
+  }, [view, current]);
+  function returnRecheckFocus(source: HTMLButtonElement, enter: boolean) {
+    pendingReturn.current?.();
+    const restored = restoreOfficialRecheckKeyboardFocus(source, check => {
+      pendingReturn.current = afterRecheckLayout(source, () => { pendingReturn.current = null; check(); },
+        event => isReturnedRecheckEnterRepeat(returnedEnter.current, event));
+    });
+    returnedEnter.current = restored && enter ? source : null;
+  }
+  function clearReturnedEnter(source: HTMLButtonElement) {
+    if (returnedEnter.current === source) returnedEnter.current = null;
+  }
   function cancelRecheck() {
     recheckRequest.current?.abort();
     recheckRequest.current = null;
@@ -573,8 +682,16 @@ export default function OfficialFinalsPanel({ view, zh, children }: {
     const selected = lookup?.game === game ? lookup : null;
     return <><button id={returnScope + game.key} data-official-recheck-source type="button" className="mt-2 me-8 inline-flex min-h-[44px] items-center rounded-md border border-accent/40 bg-accent/10 px-2 text-sm font-semibold text-accent hover:bg-accent/20 scroll-mt-[calc(5rem+env(safe-area-inset-top,0px))] sm:scroll-mb-[8px]"
       aria-label={`${text} · ${game.away.name} · ${game.home.name}`}
-      onBlur={() => selected?.abandonFocus()}
-      onKeyDown={event => { if (event.key === "Escape" && selected) setSelection(null); }}
+      onBlur={event => { clearReturnedEnter(event.currentTarget); selected?.abandonFocus(); }}
+      onKeyUp={event => {
+        if (event.key === "Enter" && event.nativeEvent.isTrusted) clearReturnedEnter(event.currentTarget);
+      }}
+      onKeyDown={event => {
+        if (isReturnedRecheckEnterRepeat(returnedEnter.current, event.nativeEvent)) { event.preventDefault(); return; }
+        // A distinct press is valid even if the previous keyup was lost.
+        if (event.key === "Enter" && event.nativeEvent.isTrusted) clearReturnedEnter(event.currentTarget);
+        if (event.key === "Escape" && selected) setSelection(null);
+      }}
       onClick={event => {
         cancelRecheck();
         if (!canReadOfficialDate(date)) return;
@@ -601,7 +718,7 @@ export default function OfficialFinalsPanel({ view, zh, children }: {
           : (zh ? "已找到场次，请主动打开本场技术统计。" : "Game found. Open its box score to view statistics.")}
       </span>}
       {offer && canRecheckOfficialCard(offer, view, game) &&
-        <OfficialRecheck offer={offer} view={view} card={game} zh={zh} dismiss={cancelRecheck} request={recheckRequest} />}
+        <OfficialRecheck offer={offer} view={view} card={game} zh={zh} dismiss={cancelRecheck} request={recheckRequest} returnFocus={returnRecheckFocus} />}
     </>;
   };
   const portalHost = lateReturn && typeof document !== "undefined"
