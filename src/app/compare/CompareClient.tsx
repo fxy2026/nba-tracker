@@ -22,10 +22,10 @@ export interface PlayerData {
   personId: number;
   firstName: string;
   lastName: string;
-  teamAbbr: string;
-  teamName: string;
-  teamCity: string;
-  jersey: string;
+  teamAbbr: string | null;
+  teamName: string | null;
+  teamCity: string | null;
+  jersey: string | null;
   position: string;
   pts: CompareStat;
   reb: CompareStat;
@@ -441,35 +441,94 @@ function TrophyRow({ p }: { p: PlayerData }) {
   );
 }
 
-const search = async (q: string, setter: (r: PlayerData[]) => void, signal: AbortSignal) => {
-  if (q.length < 2) { setter([]); return; }
-  try {
-    const res = await fetch(`/api/search?q=${encodeURIComponent(q)}&context=1`, { signal });
-    if (res.ok) {
-      const json = await res.json();
-      if (!signal.aborted) setter(json.data || []);
-    }
-  } catch { /* ignore */ }
-};
+function isPickerRow(value: unknown): value is PlayerData {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  if (!Number.isSafeInteger(row.personId) || (row.personId as number) <= 0 ||
+      typeof row.firstName !== "string" || !row.firstName.trim() || typeof row.lastName !== "string") return false;
+  const strings = ["position", "story", "storyZh", "season"];
+  const nullableStrings = ["teamAbbr", "teamName", "teamCity", "jersey"];
+  if (nullableStrings.some(key => row[key] != null && typeof row[key] !== "string")) return false;
+  if (strings.some(key => row[key] !== undefined && typeof row[key] !== "string")) return false;
+  const flags = ["isLegend", "isIconicSeason", "mvp", "champion", "finalsMvp", "dpoy", "scoringTitle"];
+  if (flags.some(key => row[key] !== undefined && typeof row[key] !== "boolean")) return false;
+  const stats = ["pts", "reb", "ast", "spg", "bpg", "fgPct", "tpPct", "ftPct", "playoffPpg", "playoffRpg", "playoffApg", "playoffGp"];
+  if (stats.some(key => row[key] != null && !isCompareStat(row[key]))) return false;
+  if (row.seasonYear !== undefined && !Number.isSafeInteger(row.seasonYear)) return false;
+  if (row.styles !== undefined && (!Array.isArray(row.styles) ||
+      !row.styles.every(style => typeof style === "string" && Object.hasOwn(PLAY_STYLE_LABEL, style)))) return false;
+  if (row.accolades != null && (typeof row.accolades !== "object" || Array.isArray(row.accolades) ||
+      !Object.values(row.accolades).every(stat => stat == null || isCompareStat(stat)))) return false;
+  if (row.indexProvenance !== undefined) {
+    if (!row.indexProvenance || typeof row.indexProvenance !== "object" || Array.isArray(row.indexProvenance)) return false;
+    const index = row.indexProvenance as Record<string, unknown>;
+    if ((index.source !== "nba-cdn" && index.source !== "bundled-archive") || typeof index.stale !== "boolean" ||
+        (index.season !== null && typeof index.season !== "string") ||
+        (index.retrievedAt !== null && typeof index.retrievedAt !== "string")) return false;
+  }
+  if (row.isIconicSeason === true) {
+    const year = row.seasonYear;
+    return typeof year === "number" && row.iconicId === `${row.personId}-${year}` &&
+      row.season === `${year}-${String((year + 1) % 100).padStart(2, "0")}`;
+  }
+  return row.iconicId === undefined;
+}
 
-function useDebouncedSearch(query: string, setResults: (r: PlayerData[]) => void) {
+type PickerSearchPhase = "idle" | "loading" | "ready" | "empty" | "error";
+
+function useDebouncedSearch(query: string, setResults: (r: PlayerData[]) => void, enabled = true) {
+  const active = enabled && query.length >= 2;
+  const [draft, setDraft] = useState({ query, active, attempt: 0 });
+  const sameDraft = draft.query === query && draft.active === active;
+  const attempt = sameDraft ? draft.attempt : draft.attempt + 1;
+  if (!sameDraft) setDraft({ query, active, attempt });
+  const [response, setResponse] = useState<{ query: string; attempt: number; phase: PickerSearchPhase } | null>(null);
+  const retried = useRef<typeof response>(null);
+  const phase = !active ? "idle" : response?.query === query && response.attempt === attempt ? response.phase : "loading";
+  const retry = () => {
+    if (phase !== "error" || !response || retried.current === response) return;
+    retried.current = response;
+    setResults([]);
+    setDraft({ query, active, attempt: attempt + 1 });
+  };
   useEffect(() => {
+    if (!active) return;
     const controller = new AbortController();
-    const t = setTimeout(() => search(query, setResults, controller.signal), 300);
-    return () => { clearTimeout(t); controller.abort(); };
-  }, [query, setResults]);
+    const { signal } = controller;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/search?q=${encodeURIComponent(query)}&context=1`, { signal });
+        if (!res.ok) throw new Error("Player search unavailable");
+        const json = await res.json();
+        if (!Array.isArray(json?.data) || !json.data.every(isPickerRow)) throw new Error("Invalid player search response");
+        if (!signal.aborted) {
+          setResults(json.data);
+          setResponse({ query, attempt, phase: json.data.length ? "ready" : "empty" });
+        }
+      } catch {
+        if (!signal.aborted) {
+          setResults([]);
+          setResponse({ query, attempt, phase: "error" });
+        }
+      }
+    }, 300);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [active, query, setResults, attempt]);
+  return { phase, retry };
 }
 
 // Search input + results dropdown shared by all three player slots.
 // `compact` is the deliberate smaller styling for the optional 3rd slot;
 // `onClear` renders the inline Remove button (3rd slot only).
-function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, onQuery, onPick, onClear }: {
+function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, onQuery, onPick, onClear, searchPhase = "idle", onRetry }: {
   player: PlayerData | null;
   query: string;
   results: PlayerData[];
   placeholder: string;
   isZh: boolean;
   compact?: boolean;
+  searchPhase?: PickerSearchPhase;
+  onRetry?: () => void;
   onQuery: (q: string) => void;
   onPick: (p: PlayerData) => void;
   onClear?: () => void;
@@ -477,12 +536,27 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
   const listId = useId();
   const rootRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const [dismissedQuery, setDismissedQuery] = useState<string | null>(null);
   const [highlight, setHighlight] = useState<{ query: string; results: PlayerData[]; index: number } | null>(null);
   // Dismiss the draft, rather than its current result array: a response that
   // arrives after Escape/outside click must not reopen the same suggestions.
   // A new preset query still opens automatically, as it did before.
   const isOpen = !player && query.length >= 2 && results.length > 0 && dismissedQuery !== query;
+  const hasDraft = !player && query.length >= 2;
+  const displayPhase = hasDraft && !results.length && dismissedQuery !== query ? searchPhase : "idle";
+  const retryVisible = displayPhase === "error" && !!onRetry;
+  const messages = {
+    loading: isZh ? "正在搜索球员…" : "Searching for players…",
+    empty: isZh ? "没有匹配的球员，请尝试其他姓名。" : "No players found. Try another name.",
+    error: isZh ? "暂时无法搜索，姓名已保留。" : "Could not search. Your input was kept.",
+  };
+  const notice = displayPhase === "loading" || displayPhase === "empty" || displayPhase === "error" ? messages[displayPhase] : "";
+  function retrySearch() {
+    if (!retryVisible) return;
+    inputRef.current?.focus();
+    onRetry?.();
+  }
   const activeIndex = isOpen && highlight?.query === query && highlight.results === results ? highlight.index : -1;
   const optionId = (index: number) => `${listId}-${comparisonPlayerId(results[index])}`;
   const dismiss = useCallback(() => {
@@ -509,14 +583,16 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
   }, [activeIndex]);
 
   return (
-    <div ref={rootRef} onBlur={(event) => {
+    <div ref={rootRef} className="relative grid grid-cols-1" onBlur={(event) => {
       if (!event.currentTarget.contains(event.relatedTarget)) dismiss();
     }}>
       <input
+        ref={inputRef}
         type="text"
         role="combobox"
         aria-label={placeholder}
         aria-autocomplete="list"
+        aria-describedby={notice ? `${listId}-status` : undefined}
         aria-expanded={isOpen}
         aria-controls={isOpen ? listId : undefined}
         aria-activedescendant={activeIndex >= 0 ? optionId(activeIndex) : undefined}
@@ -532,10 +608,10 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing || event.keyCode === 229) return;
           if (event.key === "Escape") {
-            if (isOpen) { event.preventDefault(); event.stopPropagation(); }
+            if (isOpen || notice) { event.preventDefault(); event.stopPropagation(); }
             dismiss();
           } else if (event.key === "Tab") {
-            dismiss();
+            if (!retryVisible || event.shiftKey) dismiss();
           } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && !player && query.length >= 2 && results.length > 0) {
             event.preventDefault();
             setDismissedQuery(null);
@@ -546,6 +622,9 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
           } else if (event.key === "Enter" && activeIndex >= 0) {
             event.preventDefault();
             pickPlayer(results[activeIndex]);
+          } else if (event.key === "Enter" && retryVisible && !event.repeat) {
+            event.preventDefault();
+            retrySearch();
           }
         }}
         placeholder={placeholder}
@@ -553,6 +632,28 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
           ? "w-full glass-tile px-4 py-2.5 text-sm text-text-primary placeholder:text-text-secondary/70 focus:outline-none focus:border-accent"
           : "w-full glass-tile px-4 py-3 text-text-primary placeholder:text-text-secondary focus:outline-none focus:border-accent"}
       />
+      {/* A pointer may leave this picker before the browser dispatches its
+          click. Keep space stable throughout the draft, even when dismissed. */}
+      {hasDraft && <div className="mt-2 text-sm text-text-secondary" data-compare-draft-feedback>
+        <div className="grid grid-cols-1">
+          {Object.values(messages).map(message =>
+            <span key={message} aria-hidden="true" className="invisible col-start-1 row-start-1">{message}</span>)}
+          <p id={`${listId}-status`} role="status" className="col-start-1 row-start-1">{notice}</p>
+        </div>
+        <div className="mt-1 min-h-11">
+          {retryVisible && <button type="button" onClick={retrySearch}
+            onKeyDown={event => {
+              if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+              event.preventDefault();
+              event.stopPropagation();
+              inputRef.current?.focus();
+              dismiss();
+            }}
+            className="min-h-11 rounded-lg px-2 text-sm font-semibold text-accent underline underline-offset-4">
+            {isZh ? "重试搜索" : "Retry search"}
+          </button>}
+        </div>
+      </div>}
       {player && onClear && (
         <button
           onClick={onClear}
@@ -569,8 +670,9 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
           role="listbox"
           aria-label={placeholder}
           className="z-50 top-full mt-1 w-full glass-tile shadow-xl max-h-48"
+          // Position against row one (the input), not the reserved feedback row.
           // Unlayered glass-tile relative/hidden rules override Tailwind utilities.
-          style={{ position: "absolute", overflowY: "auto" }}
+          style={{ position: "absolute", gridRow: "1 / 2", gridColumn: "1 / 2", insetInline: 0, overflowY: "auto" }}
         >
           {results.map((p, index) => (
             <button key={comparisonPlayerId(p)} id={optionId(index)} type="button" role="option"
@@ -794,9 +896,16 @@ export default function ComparePage() {
     }
   };
 
-  useDebouncedSearch(query1, setResults1);
-  useDebouncedSearch(query2, setResults2);
-  useDebouncedSearch(query3, setResults3);
+  const search1 = useDebouncedSearch(query1, setResults1);
+  const search2 = useDebouncedSearch(query2, setResults2);
+  const thirdAvailable = !!(player1 || player2);
+  // A hidden name draft is not part of the URL identity contract. Clear it
+  // so remounting slot three cannot reopen a stale query or retry.
+  if (!thirdAvailable && (query3 || results3.length)) {
+    if (query3) setQuery3("");
+    if (results3.length) setResults3([]);
+  }
+  const search3 = useDebouncedSearch(query3, setResults3, thirdAvailable);
 
   const headshotUrl = (id: number) => playerHeadshotUrl(id, "260x190");
 
@@ -830,6 +939,8 @@ export default function ComparePage() {
             player={player1}
             query={query1}
             results={results1}
+            searchPhase={search1.phase}
+            onRetry={search1.retry}
             placeholder={t.comparePage.searchPlayer1}
             isZh={isZh}
             onQuery={(q) => { setQuery1(q); setResults1([]); selectPlayer(0, null); }}
@@ -864,6 +975,8 @@ export default function ComparePage() {
             player={player2}
             query={query2}
             results={results2}
+            searchPhase={search2.phase}
+            onRetry={search2.retry}
             placeholder={t.comparePage.searchPlayer2}
             isZh={isZh}
             onQuery={(q) => { setQuery2(q); setResults2([]); selectPlayer(1, null); }}
@@ -882,6 +995,8 @@ export default function ComparePage() {
               player={player3}
               query={query3}
               results={results3}
+              searchPhase={search3.phase}
+              onRetry={search3.retry}
               placeholder={isZh ? "（可选）加入第 3 个球员对比" : "(optional) add a 3rd player"}
               isZh={isZh}
               compact

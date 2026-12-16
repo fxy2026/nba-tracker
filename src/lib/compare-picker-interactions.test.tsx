@@ -66,7 +66,7 @@ import CompareClient, { type PlayerData } from '@/app/compare/CompareClient';
 
 type BoxProps = {
   player: PlayerData | null; query: string; results: PlayerData[]; placeholder: string;
-  isZh: boolean; compact?: boolean; onPick: (p: PlayerData) => void;
+  isZh: boolean; compact?: boolean; searchPhase?: string; onRetry?: () => void; onPick: (p: PlayerData) => void;
   onQuery: (q: string) => void; onClear?: () => void;
 };
 type Element = ReactElement<Record<string, unknown>>;
@@ -261,4 +261,55 @@ describe('Compare picker dismissal and keyboard interaction', () => {
     update({ query: 'Curry', player: curry }); expect(options()).toHaveLength(0);
     unmount(); expect(listeners.get('pointerdown')?.size ?? 0).toBe(0);
   });
+});
+
+it.each(["en", "zh"])("reports a failure and only retries a matching draft explicitly (%s)", locale => {
+  const onRetry = vi.fn();
+  update({ results: [], searchPhase: "error", onRetry, isZh: locale === "zh" });
+  const retry = nodes(tree).find(n => n.type === "button" && n.props.children === (locale === "zh" ? "重试搜索" : "Retry search"));
+  expect(retry?.props.className).toContain("min-h-11");
+  expect(nodes(tree).some(n => n.props.role === "status")).toBe(true);
+  key("Enter", { nativeEvent: { isComposing: true } });
+  expect(onRetry).not.toHaveBeenCalled();
+  key("Enter");
+  expect(onRetry).toHaveBeenCalledOnce();
+  expect(props.onPick).not.toHaveBeenCalled();
+  update({ searchPhase: "loading" });
+  key("Escape");
+  update({ searchPhase: "error" });
+  expect(nodes(tree).some(n => n.type === "button")).toBe(false);
+  call(input(), "onFocus");
+  call(nodes(tree).find(n => n.type === "button")!, "onClick");
+  expect(onRetry).toHaveBeenCalledTimes(2);
+  expect(focus).toHaveBeenCalled();
+  update({ searchPhase: "empty" });
+  key("Enter");
+  expect(onRetry).toHaveBeenCalledTimes(2);
+});
+
+it("allows forward Tab from an error input into its retry control without showing a late result after blur", () => {
+  update({ results: [], searchPhase: "error", onRetry: vi.fn() });
+  key("Tab", { shiftKey: false });
+  expect(nodes(tree).some(n => n.type === "button")).toBe(true);
+  blur(outside);
+  update({ searchPhase: "ready", results: [curry] });
+  expect(input().props["aria-expanded"]).toBe(false);
+});
+
+it("keeps the draft's feedback layout mounted when a pointer leaves and a response arrives", () => {
+  const space = () => nodes(tree).find(n => Object.hasOwn(n.props, "data-compare-draft-feedback"));
+  update({ results: [], searchPhase: "error", onRetry: vi.fn() });
+  expect(space()?.type).toBe("div");
+  point(outside);
+  expect(space()?.type).toBe("div");
+  expect(nodes(tree).some(n => n.type === "button")).toBe(false);
+  update({ searchPhase: "ready", results: [curry] });
+  expect(space()?.type).toBe("div");
+  expect(input().props["aria-expanded"]).toBe(false);
+});
+
+it("positions the results from the input grid row instead of the draft status space", () => {
+  const list = nodes(tree).find(n => n.props.role === "listbox");
+  expect(list?.props.style).toMatchObject({ gridRow: "1 / 2", gridColumn: "1 / 2" });
+  expect(nodes(tree).some(n => Object.hasOwn(n.props, "data-compare-draft-feedback"))).toBe(true);
 });
