@@ -1,6 +1,7 @@
 import type { PlayerInfo, PlayerIndexSnapshot } from "./api";
 import type { PlayerIndexProvenance } from "./player-index-provenance";
 import { normalizePlayerSearchText } from "./player-search-text";
+import { teamCodeForChineseScoreName } from "./score-team-presentation";
 import { expandQuery } from "./playerAliases";
 import { preferredAliasPlayerId } from "./player-alias-identities";
 
@@ -82,16 +83,24 @@ type NormalizedIdentity = ReturnType<typeof normalizedIdentity>;
 
 /** Normalize on demand for callers supplying their own, potentially mutable, rows. */
 export function searchPlayerIdentities(players: readonly PlayerIdentity[], query: string): PlayerIdentity[] {
-  return rankPlayerIdentities(players, query, normalizedIdentity);
+  return rankPlayerIdentities(players, query, normalizedIdentity, row => row);
 }
 /** The server supplies its own immutable directory. Store only directory text, not queries or results. */
 export function preparePlayerIdentitySearch(players: readonly PlayerIdentity[]): (query: string) => PlayerIdentity[] {
   const normalized = players.map(normalizedIdentity);
-  return query => rankPlayerIdentities(normalized, query, row => row);
+  return query => rankPlayerIdentities(normalized, query, row => row, row => row.player);
 }
-function rankPlayerIdentities<T>(rows: readonly T[], query: string, getNormalized: (row: T) => NormalizedIdentity): PlayerIdentity[] {
+const compareIdentityNames = (a: PlayerIdentity, b: PlayerIdentity) => a.name.localeCompare(b.name, "en") || a.id - b.id;
+
+function rankPlayerIdentities<T>(
+  rows: readonly T[], query: string, getNormalized: (row: T) => NormalizedIdentity, getPlayer: (row: T) => PlayerIdentity,
+): PlayerIdentity[] {
   const needle = normalizePlayerSearchText(query).slice(0, 100);
   if (!needle) return [];
+  const exactTeam = teamCodeForChineseScoreName(needle);
+  // Only the queried index contributes teamAbbr. Historical identities and
+  // aliases do not supply team membership to this exact-label branch.
+  if (exactTeam) return rows.map(getPlayer).filter(player => player.teamAbbr === exactTeam).sort(compareIdentityNames);
   const terms = [...new Set(expandQuery(needle).map(normalizePlayerSearchText))];
   // Unicode name boundaries distinguish Curry from Scurry, including hyphenated
   // surnames. Compile escaped literal queries once, not once per identity.
@@ -109,5 +118,5 @@ function rankPlayerIdentities<T>(rows: readonly T[], query: string, getNormalize
       : terms.some(term => names.some(name => name.includes(term))) ? 5
       : terms.some(term => team.includes(term)) ? 6 : 7;
     return { player, score };
-  }).filter(match => match.score < 7).sort((a, b) => a.score - b.score || a.player.name.localeCompare(b.player.name, "en") || a.player.id - b.player.id).map(match => match.player);
+  }).filter(match => match.score < 7).sort((a, b) => a.score - b.score || compareIdentityNames(a.player, b.player)).map(match => match.player);
 }

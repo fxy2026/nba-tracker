@@ -1,5 +1,6 @@
 import type { CSSProperties } from "react";
 import { TEAM_META } from "./teams";
+import { normalizePlayerSearchText } from "./player-search-text";
 
 const NAMES_ZH: Record<string, string> = {
   ATL: "老鹰", BOS: "凯尔特人", BKN: "篮网", CHA: "黄蜂", CHI: "公牛", CLE: "骑士",
@@ -8,6 +9,13 @@ const NAMES_ZH: Record<string, string> = {
   NOP: "鹈鹕", NYK: "尼克斯", OKC: "雷霆", ORL: "魔术", PHI: "76人", PHX: "太阳",
   POR: "开拓者", SAC: "国王", SAS: "马刺", TOR: "猛龙", UTA: "爵士", WAS: "奇才",
 };
+
+const TEAM_CODES_ZH = new Map(Object.entries(NAMES_ZH).map(([code, name]) => [normalizePlayerSearchText(name), code]));
+
+/** Exact scoreboard label only. Callers already normalize their search text. */
+export function teamCodeForChineseScoreName(normalizedQuery: string): string | null {
+  return TEAM_CODES_ZH.get(normalizedQuery) ?? null;
+}
 
 export function scoreTeamName(tricode: string, isZh: boolean): string {
   return (isZh ? NAMES_ZH[tricode] : TEAM_META[tricode]?.name) ?? tricode;
