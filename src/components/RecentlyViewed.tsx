@@ -1,13 +1,25 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import Link from "next/link";
+import Link, { useLinkStatus } from "next/link";
 import { Clock, User, Users, Trophy } from "lucide-react";
 import { getRecent, recentItemHref, type RecentItem } from "@/lib/recentlyViewed";
 import { useLocale } from "@/components/LocaleProvider";
 import PlayerHeadshot from "@/components/PlayerHeadshot";
 import TeamLogo from "@/components/TeamLogo";
 import { TEAM_META } from "@/lib/teams";
+
+function RecentKind({ label, isZh }: { label: string; isZh: boolean }) {
+  const { pending } = useLinkStatus();
+  return (
+    <p className="relative text-[11px] font-mono uppercase tracking-[0.1em] text-text-secondary/60">
+      <span className={pending ? "invisible" : undefined}>{label}</span>
+      <span role="status" className="absolute inset-0 whitespace-nowrap normal-case tracking-normal text-accent">
+        {pending ? (isZh ? "打开中…" : "Opening…") : null}
+      </span>
+    </p>
+  );
+}
 
 // Homepage component that surfaces a user's last 6-8 detail-page visits.
 // Returns null on first visit (no history) — never shows an empty skeleton.
@@ -43,6 +55,7 @@ export default function RecentlyViewed() {
             <Link
               key={`${it.kind}-${it.id}`}
               href={href}
+              prefetch={false}
               className="glass-tile shrink-0 min-w-[140px] max-w-[220px] p-2.5 flex items-center gap-2 group cursor-pointer"
               aria-label={`${isZh ? "查看" : "View"} ${it.label}`}
             >
@@ -57,9 +70,9 @@ export default function RecentlyViewed() {
                 </div>
               )}
               <div className="flex-1 min-w-0">
-                <p className="text-[11px] font-mono uppercase tracking-[0.1em] text-text-secondary/60">
-                  {it.kind === "player" ? (isZh ? "球员" : "Player") : it.kind === "team" ? (isZh ? "球队" : "Team")  : it.kind === "series" ? (isZh ? "系列赛" : "Series") : (isZh ? "比赛" : "Game")}
-                </p>
+                <RecentKind isZh={isZh} label={it.kind === "player" ? (isZh ? "球员" : "Player")
+                  : it.kind === "team" ? (isZh ? "球队" : "Team")
+                  : it.kind === "series" ? (isZh ? "系列赛" : "Series") : (isZh ? "比赛" : "Game")} />
                 <p className="text-xs font-medium text-text-primary group-hover:text-accent transition-colors truncate">{it.label}</p>
               </div>
             </Link>
