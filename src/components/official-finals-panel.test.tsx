@@ -5,7 +5,7 @@ import EspnScoreboard from "./EspnScoreboard";
 import { lateReturnOffset } from "./OfficialLateReturnButton";
 import { fetchOfficial, revealOfficialLookupFeedback, watchOfficialLookupReading, restoreLookupReading, captureLookupReading, safeLateReturnShift } from "./OfficialFinalsPanel";
 
-import { canRecheckOfficialCard, recheckTimerDelay } from "./OfficialFinalsPanel";
+import { canRecheckOfficialCard, isReturnedRecheckEnterRepeat, recheckTimerDelay, restoreOfficialRecheckKeyboardFocus } from "./OfficialFinalsPanel";
 import type { NbaPublicFinal } from "@/lib/nba-public-finals";
 
 const flags = vi.hoisted(() => ({ locale: "zh" }));
@@ -299,4 +299,111 @@ it("uses the measured lower dock strip without encroaching on the bottom navigat
   expect(lateReturnOffset(dock, surrounding, 116)).toBeNull();
   expect(lateReturnOffset(dock, surrounding, 116, 747)).toBe(-14);
   expect(lateReturnOffset(dock, surrounding, 116, 745)).toBeNull();
+});
+
+function keyboardRecheckFixture({
+  buttonTop = 124, pageY = 600, height = 812, viewportTop = 0, viewportHeight = height,
+  connected = true, disabled = false, hidden = false, inert = false, focusAccepted = true,
+}: {
+  buttonTop?: number; pageY?: number; height?: number; viewportTop?: number; viewportHeight?: number;
+  connected?: boolean; disabled?: boolean; hidden?: boolean; inert?: boolean; focusAccepted?: boolean;
+} = {}) {
+  const scrollBy = vi.fn();
+  const rect = (top: number, height: number) => ({ top, bottom: top + height, left: 24, right: 224, height, width: 200 });
+  const header = { getBoundingClientRect: () => rect(0, 48) };
+  const date = { getBoundingClientRect: () => rect(48, 66) };
+  const bottom = { getBoundingClientRect: () => rect(height - 56, 56) };
+  const doc = {
+    hidden, activeElement: null as unknown, documentElement: {},
+    querySelector(selector: string) { return selector.includes("sticky-offset") ? date : selector.includes("safe-area-top") ? header : bottom; },
+    scrollingElement: { scrollHeight: 2200 },
+    defaultView: {
+      innerHeight: height, innerWidth: 390, scrollY: pageY, scrollBy,
+      visualViewport: { offsetTop: viewportTop, offsetLeft: 0, height: viewportHeight, width: 390 },
+      getComputedStyle: () => ({ visibility: "visible", scrollPaddingTop: "64px", scrollPaddingBottom: "68px" }),
+    },
+  };
+  const focus = vi.fn(() => { if (focusAccepted) doc.activeElement = source; });
+  const source = {
+    ownerDocument: doc, isConnected: connected, disabled, closest: () => inert ? {} : null,
+    getBoundingClientRect: () => rect(buttonTop, 44), focus,
+  } as unknown as HTMLButtonElement;
+  vi.stubGlobal("getComputedStyle", () => ({ position: "sticky", top: "48px" }));
+  return { source, focus, scrollBy };
+}
+
+it.each([
+  [84, -36], [63, -57], [49, -71], [124, 0], [720, 26],
+])("returns keyboard focus and only compensates the actual obstruction at y=%i", (buttonTop, shift) => {
+  const { source, focus, scrollBy } = keyboardRecheckFixture({ buttonTop });
+  try {
+    restoreOfficialRecheckKeyboardFocus(source);
+    expect(focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+    if (shift) expect(scrollBy).toHaveBeenCalledExactlyOnceWith({ top: shift, behavior: "instant" });
+    else expect(scrollBy).not.toHaveBeenCalled();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it.each([
+  { pageY: 20, buttonTop: 49 },
+  { viewportTop: 60, viewportHeight: 160 },
+  { connected: false },
+  { disabled: true },
+  { hidden: true },
+  { inert: true },
+])("does not move focus or scroll if a keyboard return is not possible (%j)", setup => {
+  const { source, focus, scrollBy } = keyboardRecheckFixture(setup);
+  try {
+    restoreOfficialRecheckKeyboardFocus(source);
+    expect(focus).not.toHaveBeenCalled();
+    expect(scrollBy).not.toHaveBeenCalled();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it("does not adjust scrolling if the original card button rejects focus", () => {
+  const { source, focus, scrollBy } = keyboardRecheckFixture({ buttonTop: 84, focusAccepted: false });
+  try {
+    restoreOfficialRecheckKeyboardFocus(source);
+    expect(focus).toHaveBeenCalledTimes(1);
+    expect(scrollBy).not.toHaveBeenCalled();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+
+it("remeasures after layout instead of committing an obsolete compensation", () => {
+  const { source, focus, scrollBy } = keyboardRecheckFixture({ buttonTop: 84 });
+  const scheduled: Array<() => void> = [];
+  const bounds = source.getBoundingClientRect();
+  try {
+    expect(restoreOfficialRecheckKeyboardFocus(source, run => scheduled.push(run))).toBe(true);
+    expect(focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+    expect(scrollBy).not.toHaveBeenCalled();
+    expect(scheduled).toHaveLength(1);
+    source.getBoundingClientRect = () => ({ ...bounds, top: 69, bottom: 113 });
+    scheduled[0]();
+    expect(scrollBy).toHaveBeenCalledExactlyOnceWith({ top: -51, behavior: "instant" });
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it("does not pull the reader back if focus moved before correction", () => {
+  const { source, scrollBy } = keyboardRecheckFixture({ buttonTop: 84 });
+  const scheduled: Array<() => void> = [];
+  try {
+    expect(restoreOfficialRecheckKeyboardFocus(source, run => scheduled.push(run))).toBe(true);
+    Object.defineProperty(source.ownerDocument, "activeElement", { value: null });
+    scheduled[0]();
+    expect(scrollBy).not.toHaveBeenCalled();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+
+it("recognizes only the trusted repeat aimed at the original Enter return button", () => {
+  const source = {} as HTMLButtonElement, other = {} as HTMLButtonElement;
+  const carriedEnter = { target: source, key: "Enter", repeat: true, isTrusted: true };
+  expect(isReturnedRecheckEnterRepeat(source, carriedEnter)).toBe(true);
+  expect(isReturnedRecheckEnterRepeat(null, carriedEnter)).toBe(false);
+  expect(isReturnedRecheckEnterRepeat(source, { ...carriedEnter, target: other })).toBe(false);
+  expect(isReturnedRecheckEnterRepeat(source, { ...carriedEnter, key: "Shift" })).toBe(false);
+  expect(isReturnedRecheckEnterRepeat(source, { ...carriedEnter, repeat: false })).toBe(false);
+  expect(isReturnedRecheckEnterRepeat(source, { ...carriedEnter, isTrusted: false })).toBe(false);
 });
