@@ -39,7 +39,7 @@ vi.mock('react', async original => ({
 import en from '@/locales/en';
 import zh from '@/locales/zh';
 vi.mock('@/components/LocaleProvider', () => ({ useLocale: () => ({ locale: runtime.locale, t: runtime.locale === 'zh' ? zh : en }) }));
-vi.mock('@/lib/timezone', () => ({ localTz: () => runtime.zone }));
+vi.mock('@/lib/timezone', async original => ({ ...await original<typeof import('@/lib/timezone')>(), localTz: () => runtime.zone }));
 vi.mock('next/navigation', () => ({ useSearchParams: () => new URL(runtime.url, 'https://example.test').searchParams }));
 import Page from '@/app/calendar/page';
 import Panel, { PlannedFixtureSection } from '@/components/PlannedFixtures';
@@ -104,7 +104,11 @@ beforeEach(() => {
   runtime.locale = 'en'; runtime.zone = 'Asia/Shanghai'; runtime.url = '/calendar?month=2026-10';
   vi.useFakeTimers(); vi.setSystemTime(new Date('2026-10-07T12:00:00Z'));
   fetcher = vi.fn(); vi.stubGlobal('fetch', fetcher);
+  vi.stubGlobal('document', new EventTarget());
+  const events = new EventTarget();
   vi.stubGlobal('window', {
+    addEventListener: events.addEventListener.bind(events), removeEventListener: events.removeEventListener.bind(events),
+    dispatchEvent: events.dispatchEvent.bind(events),
     get location() { return new URL(runtime.url, 'https://example.test'); },
     history: { replaceState: vi.fn((_state: unknown, _unused: string, href: string) => { runtime.url = href; runtime.dirty = true; }) },
   });
@@ -228,6 +232,33 @@ describe('planned schedule team request ownership', () => {
     mount(() => Panel({ team: 'LAL' })); vi.setSystemTime(new Date('2026-10-08T12:00:00Z')); rerender(); await settle();
     expect(fetcher.mock.calls[1][0]).toContain('from=2026-10-08');
     old.resolve(response(planned('LAL', 1))); await settle(); expect(displayedView()?.fixtures[0].sourceNumber).toBe(2); expect(signal().aborted).toBe(true);
+  });
+  it.each([false, true])('rechecks one atomic date/zone scope on resume (compact=%s)', async compact => {
+    const old = deferred<Reply>(), current = deferred<Reply>();
+    fetcher.mockImplementationOnce(() => old.promise).mockImplementationOnce(() => current.promise);
+    mount(() => Panel({ team: 'LAL', compact }));
+    runtime.zone = 'Pacific/Honolulu';
+    vi.setSystemTime(new Date('2026-10-08T16:00:00Z'));
+    window.dispatchEvent(new Event('pageshow')); window.dispatchEvent(new Event('focus'));
+    flush(); await settle();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher.mock.calls[1][0]).toBe('/api/planned-fixtures?from=2026-10-08&tz=Pacific%2FHonolulu&limit=8&team=LAL');
+    expect(signal().aborted).toBe(true); expect(loading()).toBe(true);
+    old.reject(new Error('late previous scope')); await settle();
+    expect(displayedView()).toBeUndefined(); expect(loading()).toBe(true);
+    current.resolve(response(planned('LAL', 2))); await settle();
+    expect(displayedView()?.fixtures[0].sourceNumber).toBe(2);
+    window.dispatchEvent(new Event('focus')); flush(); await settle();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+  it('updates after a foreground local midnight without a forced rerender', async () => {
+    vi.setSystemTime(new Date('2026-10-07T15:59:59.900Z'));
+    fetcher.mockResolvedValueOnce(response(planned('LAL', 1))).mockResolvedValueOnce(response(planned('LAL', 2)));
+    mount(() => Panel({ team: 'LAL' })); await settle();
+    expect(displayedView()?.fixtures[0].sourceNumber).toBe(1);
+    vi.advanceTimersByTime(100); flush(); await settle();
+    expect(fetcher.mock.calls[1]?.[0]).toContain('from=2026-10-08&tz=Asia%2FShanghai');
+    expect(displayedView()?.fixtures[0].sourceNumber).toBe(2);
   });
   it('unmount cancels a retry and prevents a late failure from setting state', async () => {
     const retry = deferred<Reply>(); fetcher.mockResolvedValueOnce({ ok: false }).mockImplementationOnce(() => retry.promise);
