@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { EspnScoreboardView, EspnScoreGame } from "@/lib/espn-scoreboard";
 import EspnScoreboard from "./EspnScoreboard";
-import { fetchOfficial, revealOfficialLookupFeedback } from "./OfficialFinalsPanel";
+import { fetchOfficial, revealOfficialLookupFeedback, watchOfficialLookupReading, restoreLookupReading, captureLookupReading } from "./OfficialFinalsPanel";
 
 const flags = vi.hoisted(() => ({ locale: "zh" }));
 vi.mock("./LocaleProvider", () => ({ useLocale: () => flags }));
@@ -129,4 +129,112 @@ it.each([
   expect(focus).not.toHaveBeenCalled();
   if (shouldScroll) expect(scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: "center", inline: "nearest", behavior: "instant" });
   else expect(scrollIntoView).not.toHaveBeenCalled();
+});
+
+function readingSession() {
+  const listeners = new Map<string, EventListener>();
+  const host = {
+    scrollY: 100, innerWidth: 800, document: { documentElement: { clientWidth: 785, clientHeight: 600 } }, performance: { now: () => 100 },
+    addEventListener(type: string, listener: EventListener) { listeners.set(type, listener); },
+    removeEventListener(type: string) { listeners.delete(type); },
+  };
+  const guard = watchOfficialLookupReading(host as unknown as Window);
+  const emit = (type: string, event = {}) => {
+    listeners.get(type)?.({ type, isTrusted: true, ...event } as Event);
+  };
+  const move = () => { host.scrollY += 25; };
+  const scroll = () => { move(); emit("scroll"); };
+  return { guard, emit, move, scroll, listeners };
+}
+it.each([
+  ["wheel", { deltaY: 25 }],
+  ["touchmove", { touches: [{ clientY: 50 }] }],
+  ["keydown", { key: "ArrowDown" }],
+] as const)("gives up only the focus opportunity after actual %s scrolling", (type, event) => {
+  const { emit, guard, scroll, listeners } = readingSession();
+  emit(type, event);
+  expect(guard.canFocus()).toBe(true);
+  scroll();
+  expect(guard.canFocus()).toBe(false);
+  expect(listeners.size).toBe(0);
+});
+it.each([
+  ["scroll", {}],
+  ["touchstart", {}],
+  ["wheel", { deltaY: 25, isTrusted: false }],
+  ["keydown", { key: "Tab" }],
+  ["keydown", { key: "ArrowDown", defaultPrevented: true }],
+  ["wheel", { deltaX: 25, deltaY: 0 }],
+] as const)("preserves normal lookup after non-scroll input %s", (type, event) => {
+  const { emit, guard, scroll, listeners } = readingSession();
+  emit(type, event);
+  scroll();
+  expect(guard.canFocus()).toBe(true);
+  guard.stop();
+  expect(listeners.size).toBe(0);
+});
+
+it("recognizes a single compositor wheel step already applied before its notification", () => {
+  const { guard, emit, move, listeners } = readingSession();
+  move();
+  emit("wheel", { deltaY: 25 });
+  expect(guard.canFocus()).toBe(false);
+  expect(listeners.size).toBe(0);
+});
+
+it.each([
+  { x: 793, release: false, invalidates: true },
+  { x: 745, release: false, invalidates: false },
+  { x: 793, release: true, invalidates: false },
+])("only treats active classic scrollbar input as a reading move ($x, $release)", ({ x, release, invalidates }) => {
+  const { guard, emit, scroll } = readingSession();
+  emit("pointerdown", { pointerType: "mouse", button: 0, clientX: x, clientY: 55 });
+  expect(guard.canFocus()).toBe(true);
+  if (release) emit("pointerup");
+  scroll();
+  expect(guard.canFocus()).toBe(!invalidates);
+});
+
+it("does not use a page-only position change as evidence for a later wheel", () => {
+  const { guard, emit, scroll } = readingSession();
+  scroll();
+  emit("wheel", { deltaY: 25 });
+  expect(guard.canFocus()).toBe(true);
+});
+
+it.each([{ after: 315, delta: 0 }, { after: 565, delta: 250 }, { after: 200, delta: -115 }])(
+  "compensates only the selected card's residual layout shift ($delta)", ({ after, delta }) => {
+    const scrollBy = vi.fn();
+    const card = { isConnected: true, getBoundingClientRect: () => ({ top: after }) };
+    restoreLookupReading({ card: card as unknown as HTMLElement, top: 315 }, { scrollBy } as unknown as Window);
+    if (delta) expect(scrollBy).toHaveBeenCalledExactlyOnceWith({ top: delta, behavior: "instant" });
+    else expect(scrollBy).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  { top: -900, bottom: -350, y: 1200, edge: "bottom", expected: -350 },
+  { top: 746, bottom: 980, y: 44, edge: undefined, expected: undefined },
+  { top: 375, bottom: 620, y: 0, edge: undefined, expected: undefined },
+  { top: 310, bottom: 555, y: 208, edge: "card", expected: 310 },
+])("chooses the current reading anchor at viewport scroll $y ($edge)", ({ top, bottom, y, edge, expected }) => {
+  const card = { getBoundingClientRect: () => ({ top, bottom, height: bottom - top, width: 270 }) };
+  const section = { querySelectorAll: () => [card], getBoundingClientRect: () => ({ bottom: bottom + 20 }) };
+  const anchor = captureLookupReading(section as unknown as HTMLElement, y, 100, 765);
+  expect(anchor?.top).toBe(edge === "bottom" ? expected! + 20 : expected);
+  expect(anchor?.card).toBe(edge === "bottom" ? section : edge === "card" ? card : undefined);
+});
+it("repairs movement of the section end even when expansion does not move its start", () => {
+  const scrollBy = vi.fn();
+  const card = { isConnected: true, getBoundingClientRect: () => ({ top: -1900, bottom: 78 }) };
+  restoreLookupReading({ card: card as unknown as HTMLElement, top: -402, edge: "bottom" }, { scrollBy } as unknown as Window);
+  expect(scrollBy).toHaveBeenCalledExactlyOnceWith({ top: 480, behavior: "instant" });
+});
+
+it.each([1, 20, 45, 71])("preserves content below an unreadable trailing strip of %ipx, even with section padding", sliver => {
+  const top = 100, bottom = top + sliver;
+  const card = { getBoundingClientRect: () => ({ top: bottom - 246, bottom, width: 280 }) };
+  const section = { querySelectorAll: () => [card], getBoundingClientRect: () => ({ bottom: bottom + 120 }) };
+  const anchor = captureLookupReading(section as unknown as HTMLElement, 1600, top, 765);
+  expect(anchor).toMatchObject({ card: section, edge: "bottom", top: bottom + 120 });
 });
