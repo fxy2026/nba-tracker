@@ -3,7 +3,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import type { EspnScoreboardView, EspnScoreGame } from "@/lib/espn-scoreboard";
 import EspnScoreboard from "./EspnScoreboard";
 import { lateReturnOffset } from "./OfficialLateReturnButton";
-import { fetchOfficial, revealOfficialLookupFeedback, watchOfficialLookupReading, restoreLookupReading, captureLookupReading, safeLateReturnShift } from "./OfficialFinalsPanel";
+import { LookupReadingBoundary, captureBoxCompletionFocus, restoreBoxCompletionFocus, startOfficialDeadline, fetchOfficial, revealOfficialLookupFeedback, watchOfficialLookupReading, restoreLookupReading, captureLookupReading, safeLateReturnShift } from "./OfficialFinalsPanel";
 
 import { canRecheckOfficialCard, isReturnedRecheckEnterRepeat, recheckTimerDelay, restoreOfficialRecheckKeyboardFocus } from "./OfficialFinalsPanel";
 import type { NbaPublicFinal } from "@/lib/nba-public-finals";
@@ -406,4 +406,216 @@ it("recognizes only the trusted repeat aimed at the original Enter return button
   expect(isReturnedRecheckEnterRepeat(source, { ...carriedEnter, key: "Shift" })).toBe(false);
   expect(isReturnedRecheckEnterRepeat(source, { ...carriedEnter, repeat: false })).toBe(false);
   expect(isReturnedRecheckEnterRepeat(source, { ...carriedEnter, isTrusted: false })).toBe(false);
+});
+
+it.each([
+  [false, "2026-12-29T05:00:00.000Z", true],
+  [true, "2026-12-29T04:59:59.999Z", true],
+  [true, "2026-12-29T05:00:00.000Z", false],
+])("checks completed JSON against ET expiry (single=%s, time=%s)", async (single, completedAt, valid) => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-12-29T04:59:59.500Z"));
+    let finish!: (value: object) => void;
+    const body = new Promise<object>(resolve => { finish = resolve; });
+    const json = vi.fn(() => body);
+    const upstream = vi.fn().mockResolvedValue({ ok: true, redirected: false, json });
+    vi.stubGlobal("fetch", upstream);
+    const params = new URLSearchParams({ date: "2026-12-14" });
+    if (single) params.set("gameId", "0022600361");
+    const reading = fetchOfficial(params, new AbortController().signal);
+    await Promise.resolve();
+    expect(json).toHaveBeenCalledOnce();
+    vi.setSystemTime(new Date(completedAt));
+    finish({ valid: true });
+    expect(await reading).toEqual(valid ? { valid: true } : null);
+    if (!valid) expect(await fetchOfficial(params, new AbortController().signal)).toBeNull();
+    expect(upstream).toHaveBeenCalledOnce();
+  } finally {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
+
+it.each([
+  [false, 20_000, true], [false, 22_000, false],
+  [true, 22_930, true], [true, 24_585, true], [true, 29_000, true], [true, 30_000, false],
+])("keeps the active request only within its own budget (single=%s, time=%s)", (single, receivedAt, accepts) => {
+  vi.useFakeTimers();
+  try {
+    const controller = new AbortController();
+    const fallback = vi.fn(() => controller.abort());
+    const deadline = startOfficialDeadline(single, fallback);
+    vi.advanceTimersByTime(receivedAt);
+    expect(deadline.check()).toBe(accepts);
+    expect(controller.signal.aborted).toBe(!accepts);
+    deadline.stop();
+    vi.advanceTimersByTime(40_000);
+    expect(fallback).toHaveBeenCalledTimes(accepts ? 0 : 1);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("blocks a late body even when the timer has not yet run", () => {
+  vi.useFakeTimers();
+  const now = vi.spyOn(performance, "now").mockReturnValue(50);
+  try {
+    const expired = vi.fn();
+    const deadline = startOfficialDeadline(true, expired);
+    now.mockReturnValue(30_050);
+    expect(deadline.check()).toBe(false);
+    expect(expired).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    now.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it.each([
+  ["visible-next", true, true, true, 185],
+  ["already-visible", true, true, true, 0],
+  ["offscreen", false, true, true, 0],
+  ["earlier", true, false, true, 0],
+  ["changed", true, true, false, 0],
+  ["pointer", true, true, true, 0],
+] as const)("protects only an unchanged visible later keyboard target on box completion (%s)", (mode, visible, after, same, delta) => {
+  class LocalElement {}
+  vi.stubGlobal("HTMLElement", LocalElement);
+  vi.stubGlobal("Node", { DOCUMENT_POSITION_FOLLOWING: 4 });
+  try {
+    const scrollBy = vi.fn(), focus = vi.fn();
+    const doc = {
+      hidden: false, documentElement: {}, activeElement: null as unknown, defaultView: {
+        innerHeight: 812,
+        getComputedStyle: (node: unknown) => node === doc.documentElement
+          ? { scrollPaddingTop: "80px", scrollPaddingBottom: "12px" } : { outlineOffset: "3px", outlineWidth: "3px" },
+        scrollBy,
+      },
+      querySelector: (selector: string) => selector === "nav.safe-area-bottom"
+        ? { getBoundingClientRect: () => ({ top: 761, bottom: 812, height: 51 }) } : null,
+    };
+    let y = visible ? 690 : 810;
+    const target = Object.assign(new LocalElement(), { ownerDocument: doc, isConnected: true, focus,
+      matches: () => mode !== "pointer", getBoundingClientRect: () => ({ top: y, bottom: y + 44, height: 44, width: 120 }),
+    });
+    doc.activeElement = target;
+    const region = { ownerDocument: doc, contains: () => false, compareDocumentPosition: () => after ? 4 : 2 };
+    const snap = captureBoxCompletionFocus(region as unknown as HTMLElement);
+    expect(Boolean(snap)).toBe(visible && after && mode !== "pointer");
+    y = mode === "already-visible" ? 690 : 896;
+    if (!same) doc.activeElement = {};
+    if (snap) restoreBoxCompletionFocus(snap);
+    expect(scrollBy.mock.calls).toEqual(delta ? [[{ top: delta, behavior: "instant" }]] : []);
+    expect(focus).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each([[-2, true], [-18, true], [1, false]])("uses the actual bottom bar, not the scroll margin (outline gap %s)", (gap, visible) => {
+  class LocalElement {}
+  vi.stubGlobal("HTMLElement", LocalElement);
+  vi.stubGlobal("Node", { DOCUMENT_POSITION_FOLLOWING: 4 });
+  try {
+    const scrollBy = vi.fn();
+    const doc = { hidden: false, documentElement: {}, activeElement: null as unknown,
+      defaultView: { innerHeight: 812, scrollBy, getComputedStyle: (node: unknown) => node === doc.documentElement
+        ? { scrollPaddingTop: "80px", scrollPaddingBottom: "68px" } : { outlineOffset: "3px", outlineWidth: "3px" } },
+      querySelector: (selector: string) => selector === "nav.safe-area-bottom"
+        ? { getBoundingClientRect: () => ({ top: 755, bottom: 812, height: 57 }) } : selector === "nav.safe-area-top"
+          ? { getBoundingClientRect: () => ({ top: 0, bottom: 64, height: 64 }) } : null,
+    };
+    let y = 755 + gap - 50;
+    const target = Object.assign(new LocalElement(), { ownerDocument: doc, isConnected: true,
+      matches: () => true, getBoundingClientRect: () => ({ top: y, bottom: y + 44, width: 90, height: 44 }),
+    });
+    doc.activeElement = target;
+    const snapshot = captureBoxCompletionFocus({ ownerDocument: doc, contains: () => false, compareDocumentPosition: () => 4 } as unknown as HTMLElement);
+    expect(Boolean(snapshot)).toBe(visible);
+    if (snapshot) {
+      restoreBoxCompletionFocus(snapshot);
+      expect(scrollBy).not.toHaveBeenCalled();
+      y += 400;
+      restoreBoxCompletionFocus(snapshot);
+      expect(scrollBy.mock.calls).toEqual([[{ top: 411 + gap, behavior: "instant" }]]);
+    }
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each([
+  ["busy", "ready", true, 60], ["busy", "error", true, 60], ["busy", "failed", true, 60],
+  ["busy", "error", true, 0], ["busy", "closed", true, 60], ["busy", "idle", true, 60],
+  ["error", "busy", true, 60], ["busy", "error", false, 60],
+] as const)("preserves focus on eligible committed single-game transitions %s → %s (box=%s, growth=%s)", (before, after, box, growth) => {
+  class LocalElement {}
+  vi.stubGlobal("HTMLElement", LocalElement);
+  vi.stubGlobal("Node", { DOCUMENT_POSITION_FOLLOWING: 4 });
+  try {
+    const scrollBy = vi.fn();
+    const doc = { hidden: false, documentElement: {}, activeElement: null as unknown,
+      defaultView: { innerHeight: 812, scrollBy, getComputedStyle: (node: unknown) => node === doc.documentElement
+        ? { scrollPaddingTop: "80px", scrollPaddingBottom: "68px" } : { outlineOffset: "3px", outlineWidth: "3px" } },
+      querySelector: (selector: string) => selector === "nav.safe-area-bottom"
+        ? { getBoundingClientRect: () => ({ top: 755, bottom: 812, height: 57 }) } : null,
+    };
+    let y = 703;
+    const target = Object.assign(new LocalElement(), { ownerDocument: doc, isConnected: true,
+      matches: () => true, getBoundingClientRect: () => ({ top: y, bottom: y + 44, width: 90, height: 44 }),
+    });
+    doc.activeElement = target;
+    const region = { ownerDocument: doc, contains: () => false, compareDocumentPosition: () => 4 } as unknown as HTMLElement;
+    const common = { children: null, box: box ? { current: region } : undefined };
+    const previous = { ...common, change: before };
+    const boundary = new LookupReadingBoundary({ ...common, change: after });
+    const snapshot = boundary.getSnapshotBeforeUpdate(previous);
+    y += growth;
+    boundary.componentDidUpdate(previous, {}, snapshot);
+    const completes = box && before === "busy" && ["ready", "error", "failed"].includes(after);
+    expect(scrollBy.mock.calls).toEqual(completes && growth ? [[{ top: growth + 9, behavior: "instant" }]] : []);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each([
+  ["corner moves behind float", 500, 241, 324, 61],
+  ["actual pre-render edge is visible", 500, 265, 324, 61],
+  ["hidden float appears after correction", 500, 241, 390, 127],
+  ["hidden float does not reserve space without displacement", 500, 241, 324, 0],
+  ["left link remains clear", 132, 241, 324, 0],
+  ["already under float", 500, 324, 420, 0],
+  ["no float at narrow breakpoint", 500, 241, 324, 0],
+] as const)("keeps the focused target clear of the floating corner: %s", (mode, right, initialY, settledY, expected) => {
+  class LocalElement {}
+  vi.stubGlobal("HTMLElement", LocalElement);
+  vi.stubGlobal("Node", { DOCUMENT_POSITION_FOLLOWING: 4 });
+  try {
+    const scrollBy = vi.fn();
+    const hidden = mode.startsWith("hidden");
+    const float = { offsetWidth: 44, offsetHeight: 44,
+      getBoundingClientRect: () => mode.startsWith("no float") ? {width:0, height:0}
+        : { top: 305, bottom: 349, left: 495, right: 539, width: 44, height: 44 },
+    };
+    const doc = { hidden: false, documentElement: {}, activeElement: null as unknown,
+      defaultView: { innerHeight: 400, innerWidth: 555, scrollBy, getComputedStyle: (node: unknown) => node === float ? { position: "fixed", right: "16px", bottom: "51px" } : node === doc.documentElement
+        ? { scrollPaddingTop: "60px", scrollPaddingBottom: hidden ? "32px" : "0px" } : { outlineOffset: "3px", outlineWidth: "3px" } },
+      querySelector: (selector: string) => selector.includes("Back to top") && selector.includes(hidden ? 'aria-hidden="true"' : 'aria-hidden="false"') ? float : null,
+    };
+    let y: number = initialY;
+    const target = Object.assign(new LocalElement(), { ownerDocument: doc, isConnected: true, matches: () => true,
+      getBoundingClientRect: () => ({ top: y, bottom: y + 33, left: 12, right, width: right - 12, height: 33 }),
+    });
+    doc.activeElement = target;
+    const snapshot = captureBoxCompletionFocus({ ownerDocument: doc, contains: () => false, compareDocumentPosition: () => 4 } as unknown as HTMLElement);
+    y = settledY;
+    if (snapshot) restoreBoxCompletionFocus(snapshot);
+    expect(scrollBy.mock.calls).toEqual(expected ? [[{ top: expected, behavior: "instant" }]] : []);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
