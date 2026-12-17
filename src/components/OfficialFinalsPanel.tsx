@@ -48,12 +48,96 @@ export function captureLookupReading(section: HTMLElement, scrollY: number, top:
     ? { card: section, top: sectionEnd, edge: "bottom" } : null;
 }
 
-type ReadingBoundaryProps = { lookup?: Pick<Lookup, "trigger" | "isReading"> | null; change: string; children: ReactNode };
+type FocusAnchor = { target: HTMLElement };
+function boxFocusViewport(doc: Document, host: Window) {
+  const offset = host.visualViewport?.offsetTop ?? 0;
+  const end = offset + (host.visualViewport?.height ?? host.innerHeight);
+  const header = doc.querySelector("nav.safe-area-top")?.getBoundingClientRect();
+  let top = header && header.height > 0 && header.top <= offset + 1 ? Math.max(offset, header.bottom) : offset;
+  const date = doc.querySelector("main .site-sticky-offset")?.getBoundingClientRect();
+  if (date && date.height > 0 && date.top <= top + 1 && date.bottom > top) top = date.bottom;
+  const nav = doc.querySelector("nav.safe-area-bottom")?.getBoundingClientRect();
+  const bottom = nav && nav.height > 0 && nav.bottom >= end - 1 ? Math.min(end, nav.top) : end;
+  return { top, bottom, offset, end };
+}
+
+function focusedOutline(target: HTMLElement, host: Window) {
+  const css = host.getComputedStyle(target);
+  const outline = Math.max(0, (parseFloat(css.outlineWidth) || 0) + (parseFloat(css.outlineOffset) || 0));
+  const box = target.getBoundingClientRect();
+  return { left: box.left - outline, right: box.right + outline, top: box.top - outline, bottom: box.bottom + outline, width: box.width, height: box.height };
+}
+
+function backToTopEnvelope(doc: Document, host: Window, target: ReturnType<typeof focusedOutline>, mode: "current" | "landing") {
+  const labels = ':is([aria-label="Back to top"],[aria-label="回到顶部"])';
+  const visible = doc.querySelector<HTMLElement>('button[aria-hidden="false"]' + labels);
+  const button = visible ?? (mode === "landing" ? doc.querySelector<HTMLElement>('button[aria-hidden="true"]' + labels) : null);
+  if (!button) return null;
+  let rect = button.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  if (!visible) {
+    // This correction can make the affordance appear. Use its fixed insets,
+    // not the translated position used while it is invisible.
+    const css = host.getComputedStyle(button);
+    const right = host.innerWidth - parseFloat(css.right);
+    const bottom = host.innerHeight - parseFloat(css.bottom);
+    if (!Number.isFinite(right) || !Number.isFinite(bottom) || css.position !== "fixed") return null;
+    rect = { ...rect, left: right - button.offsetWidth, right, top: bottom - button.offsetHeight, bottom,
+      width: button.offsetWidth, height: button.offsetHeight };
+  }
+  // Include BackToTop's hover:scale-110 at a new landing, not when deciding
+  // whether focus was already obstructed in the previously rendered frame.
+  const hoverX = mode === "landing" ? Math.max(0, (button.offsetWidth * 1.1 - rect.width) / 2) : 0;
+  const hoverY = mode === "landing" ? Math.max(0, (button.offsetHeight * 1.1 - rect.height) / 2) : 0;
+  if (target.right <= rect.left - hoverX || target.left >= rect.right + hoverX) return null;
+  return { top: rect.top - hoverY, bottom: rect.bottom + hoverY };
+}
+
+function overlapsBackToTop(rect: ReturnType<typeof focusedOutline>, envelope: ReturnType<typeof backToTopEnvelope>, shift = 0) {
+  return Boolean(envelope && rect.bottom - shift > envelope.top && rect.top - shift < envelope.bottom);
+}
+
+export function captureBoxCompletionFocus(region: HTMLElement): FocusAnchor | null {
+  const doc = region.ownerDocument, host = doc.defaultView, target = doc.activeElement;
+  if (!host || doc.hidden || !(target instanceof HTMLElement) || !target.matches(":focus-visible") ||
+      region.contains(target) || !(region.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_FOLLOWING)) return null;
+  const viewport = boxFocusViewport(doc, host);
+  const rect = focusedOutline(target, host);
+  return rect.width > 0 && rect.height > 0 && rect.top >= viewport.top && rect.bottom <= viewport.bottom &&
+    !overlapsBackToTop(rect, backToTopEnvelope(doc, host, rect, "current")) ? { target } : null;
+}
+
+export function restoreBoxCompletionFocus({ target }: FocusAnchor) {
+  const doc = target.ownerDocument, host = doc.defaultView;
+  if (!host || doc.hidden || !target.isConnected || doc.activeElement !== target || !target.matches(":focus-visible")) return;
+  const viewport = boxFocusViewport(doc, host);
+  const rect = focusedOutline(target, host);
+  if (rect.width <= 0 || rect.height <= 0 ||
+      (rect.bottom <= viewport.bottom && !overlapsBackToTop(rect, backToTopEnvelope(doc, host, rect, "current")))) return;
+  const envelope = backToTopEnvelope(doc, host, rect, "landing");
+  const css = host.getComputedStyle(doc.documentElement);
+  const paddedTop = Math.max(viewport.top, viewport.offset + (parseFloat(css.scrollPaddingTop) || 0));
+  const paddedBottom = Math.min(viewport.bottom, viewport.end - (parseFloat(css.scrollPaddingBottom) || 0));
+  function scrollAmount(bottom: number) {
+    const shift = Math.max(0, Math.ceil(rect.bottom - bottom));
+    return envelope && overlapsBackToTop(rect, envelope, shift) ? Math.ceil(rect.bottom - envelope.top) : shift;
+  }
+  const preferred = scrollAmount(paddedBottom);
+  const shift = rect.top - preferred >= paddedTop ? preferred : scrollAmount(viewport.bottom);
+  if (rect.top - shift >= viewport.top) host.scrollBy({ top: shift, behavior: "instant" });
+}
+
+type ReadingBoundaryProps = { lookup?: Pick<Lookup, "trigger" | "isReading"> | null; box?: RefObject<HTMLElement | null>; change: string; children: ReactNode };
+type BoundaryAnchor = ReadingAnchor | FocusAnchor | null;
 /** Snapshot around this lookup's own DOM commit, not an earlier scroll event.
  * Measuring again after layout accounts for any browser scroll anchoring. */
-class LookupReadingBoundary extends Component<ReadingBoundaryProps, object, ReadingAnchor | null> {
-  getSnapshotBeforeUpdate(previous: ReadingBoundaryProps): ReadingAnchor | null {
-    const { lookup, change } = this.props;
+export class LookupReadingBoundary extends Component<ReadingBoundaryProps, object, BoundaryAnchor> {
+  getSnapshotBeforeUpdate(previous: ReadingBoundaryProps): BoundaryAnchor {
+    const { lookup, box, change } = this.props;
+    if (box?.current && previous.change === "busy" && (change === "ready" || change === "error" || change === "failed")) {
+      const focus = captureBoxCompletionFocus(box.current);
+      if (focus) return focus;
+    }
     if (!lookup || lookup !== previous.lookup || change === previous.change ||
         change === "closed" || change === "busy" || change === "loading" || !lookup.isReading() ||
         !lookup.trigger.isConnected) return null;
@@ -66,7 +150,8 @@ class LookupReadingBoundary extends Component<ReadingBoundaryProps, object, Read
     const bottom = viewportTop + (host.visualViewport?.height ?? host.innerHeight) - (parseFloat(css.scrollPaddingBottom) || 0);
     return captureLookupReading(section, host.scrollY, top, bottom);
   }
-  componentDidUpdate(_props: ReadingBoundaryProps, _state: object, anchor: ReadingAnchor | null) {
+  componentDidUpdate(_props: ReadingBoundaryProps, _state: object, anchor: BoundaryAnchor) {
+    if (anchor && "target" in anchor) { restoreBoxCompletionFocus(anchor); return; }
     const host = anchor?.card.ownerDocument.defaultView;
     if (anchor && host) restoreLookupReading(anchor, host);
   }
@@ -80,11 +165,36 @@ type DisclosureProps = {
 };
 type Content = { state: "closed" | "busy" | "error" } | { state: "ready"; rows: ReactNode };
 
+/** The request budget includes parsing JSON, even when a timer callback is delayed. */
+export function startOfficialDeadline(singleGame: boolean, expire: () => void) {
+  const budget = singleGame ? 30_000 : 22_000;
+  const expires = performance.now() + budget;
+  let active = true;
+  const timer = setTimeout(timeout, budget);
+  function stop() {
+    active = false;
+    clearTimeout(timer);
+  }
+  function timeout() {
+    if (!active) return;
+    stop();
+    expire();
+  }
+  return {
+    stop,
+    check() {
+      if (performance.now() >= expires) timeout();
+      return active;
+    },
+  };
+}
+
 /** The only request entry point is an explicit user action. The parent keys
  * each disclosure by its calendar scope, not by its place in the list. */
 export function OfficialDisclosure({ label, context, failure, zh, load, external, clearLookup, onManualRead, boxSummary }: DisclosureProps) {
   const id = useId();
   const button = useRef<HTMLButtonElement>(null);
+  const surface = useRef<HTMLDivElement>(null);
   const pending = useRef<AbortController | null>(null);
   const cardOwned = useRef(false);
   const [content, setContent] = useState<Content>({ state: "closed" });
@@ -112,20 +222,20 @@ export function OfficialDisclosure({ label, context, failure, zh, load, external
     cardOwned.current = fromCard;
     pending.current = controller;
     setContent({ state: "busy" });
-    const deadline = setTimeout(() => {
+    const deadline = startOfficialDeadline(Boolean(boxSummary), () => {
       if (pending.current !== controller) return;
       pending.current = null;
       controller.abort();
       setContent({ state: "error" });
-    }, 22000);
-    controller.signal.addEventListener("abort", () => clearTimeout(deadline), { once: true });
+    });
+    controller.signal.addEventListener("abort", deadline.stop, { once: true });
     try {
       const rows = await load(controller.signal, reload);
-      if (pending.current === controller) setContent(rows ? { state: "ready", rows } : { state: "error" });
+      if (deadline.check() && pending.current === controller) setContent(rows ? { state: "ready", rows } : { state: "error" });
     } catch {
       if (pending.current === controller) setContent({ state: "error" });
     } finally {
-      clearTimeout(deadline);
+      deadline.stop();
       if (pending.current === controller) pending.current = null;
     }
   }
@@ -156,13 +266,15 @@ export function OfficialDisclosure({ label, context, failure, zh, load, external
     <span>{label}</span>
     <span className="flex items-center gap-2 text-xs font-medium text-text-secondary">{context}<span aria-hidden="true">{open ? "−" : "+"}</span></span>
   </button>;
-  return <LookupReadingBoundary lookup={external} change={content.state}><div className="min-w-0" onKeyDown={event => {
+  return <LookupReadingBoundary lookup={external} box={boxSummary ? surface : undefined} change={content.state}><div ref={surface} className="min-w-0" onKeyDown={event => {
     if (open && event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); }
   }}>
     {boxSummary ? <div data-official-box-summary>{boxSummary}{trigger}</div> : trigger}
     <div id={id} hidden={!open}>
-      <span role="status" className={content.state === "ready" ? "sr-only" : "block px-2 text-xs text-text-secondary"}>
-        {content.state === "busy" ? (zh ? "正在核实 NBA 官方记录…" : "Checking NBA records…")
+      <span role="status" className={content.state === "ready" ? "sr-only" : `block px-2 text-xs text-text-secondary${boxSummary ? " mt-2" : ""}`}>
+        {content.state === "busy" ? (boxSummary
+          ? (zh ? "正在核实本场，等待期间可收起。" : "Checking this game. You can close it while you wait.")
+          : (zh ? "正在核实 NBA 官方记录…" : "Checking NBA records…"))
           : content.state === "error" ? failure : content.state === "ready" ? (zh ? "已载入" : "Loaded") + " · " + context : ""}
       </span>
       {content.state === "error" && <button type="button" className="scroll-mt-20 scroll-mb-2 min-h-11 px-2 text-sm text-accent underline underline-offset-4"
@@ -197,10 +309,13 @@ export const canReadOfficialDate = (date: string) => inWindow(date, easternToday
 
 export async function fetchOfficial(query: URLSearchParams, signal: AbortSignal): Promise<unknown> {
   // Keyboard activation can race the first date tick after ET midnight.
-  if (!canReadOfficialDate(query.get("date") ?? "")) return null;
+  const date = query.get("date") ?? "";
+  if (!canReadOfficialDate(date)) return null;
   const response = await fetch("/api/official-finals?" + query, { signal, cache: "no-store", redirect: "error", credentials: "omit" });
   if (!response.ok || response.redirected) return null;
-  return response.json();
+  const value: unknown = await response.json();
+  if (signal.aborted || (query.has("gameId") && !canReadOfficialDate(date))) return null;
+  return value;
 }
 
 /** A local day can straddle two NBA dates. ESPN identifies the date window
@@ -307,7 +422,6 @@ export function watchOfficialLookupReading(host: Window) {
 }
 
 const RECHECK_OFFER_MS = 30_000;
-const RECHECK_REQUEST_MS = 22_000;
 export type RecheckIdentity = { key: string; sourceUrl: string | null; date: string; zone: string; final: NbaPublicFinal };
 type RecheckOffer = RecheckIdentity & { expires: number };
 
@@ -465,33 +579,33 @@ function OfficialRecheck({ offer, view, card, zh, dismiss, request, returnFocus 
     const controller = new AbortController();
     request.current = controller;
     setState({ phase: "busy" });
-    const deadline = window.setTimeout(() => {
+    const deadline = startOfficialDeadline(true, () => {
       if (request.current !== controller) return;
       request.current = null;
       controller.abort();
       setState({ phase: "failed" });
-    }, RECHECK_REQUEST_MS);
-    controller.signal.addEventListener("abort", () => window.clearTimeout(deadline), { once: true });
+    });
+    controller.signal.addEventListener("abort", deadline.stop, { once: true });
     try {
       const [rows, value] = await Promise.all([
         import("./OfficialFinalsRows"),
         fetchOfficial(new URLSearchParams({ date: offer.final.gameDate, gameId: offer.final.nbaGameId }), controller.signal),
       ]);
-      if (request.current === controller && !controller.signal.aborted) {
+      if (deadline.check() && request.current === controller && !controller.signal.aborted) {
         const result = canReadOfficialDate(offer.final.gameDate) ? rows.recheckedOfficialBox(value, offer.final, offer.zone, zh, offer) : null;
         setState(result ? { phase: "ready", rows: result } : { phase: "failed" });
       }
     } catch {
       if (request.current === controller && !controller.signal.aborted) setState({ phase: "failed" });
     } finally {
-      window.clearTimeout(deadline);
+      deadline.stop();
       reading.stop();
       if (request.current === controller) request.current = null;
     }
   }
 
   const label = zh ? "重查本场技术统计" : "Recheck this box score";
-  return <LookupReadingBoundary lookup={anchor} change={state.phase}><div ref={surface} className="my-8 min-w-0" onKeyDown={event => {
+  return <LookupReadingBoundary lookup={anchor} box={surface} change={state.phase}><div ref={surface} className="my-8 min-w-0" onKeyDown={event => {
     if (event.key === "Escape") { event.stopPropagation(); cancelFrom(event.currentTarget, event.nativeEvent.isTrusted); }
   }}>
     <button data-official-recheck type="button" className="min-h-11 rounded-md border border-accent/40 px-2 text-sm font-semibold text-accent focus-visible:bg-accent/10"
@@ -509,8 +623,8 @@ function OfficialRecheck({ offer, view, card, zh, dismiss, request, returnFocus 
         : state.phase !== "idle" ? (zh ? "关闭重查" : "Close recheck") : label}
     </button>
     <div id={id} hidden={state.phase === "idle"}>
-      <p role="status" className={state.phase === "ready" ? "sr-only" : "text-xs text-text-secondary"}>
-        {state.phase === "busy" ? (zh ? "正在核实本场…" : "Checking this game…")
+      <p role="status" className={state.phase === "ready" ? "sr-only" : "mt-2 text-xs text-text-secondary"}>
+        {state.phase === "busy" ? (zh ? "正在核实本场，等待期间可取消。" : "Checking this game. You can cancel while you wait.")
           : state.phase === "ready" ? (zh ? "已载入本场技术统计。" : "Box score loaded.")
           : state.phase === "failed" ? (zh ? "无法核实本场，请用原入口按日查找。" : "Could not verify this game. Use Find box score to look up the day.")
           : null}
