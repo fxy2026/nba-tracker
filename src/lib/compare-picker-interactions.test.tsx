@@ -456,3 +456,12 @@ it.each([
   call(button, "onBlur", { currentTarget: target });
   expect(reading.size).toBe(0);
 });
+
+it("keeps stacked suggestions in the draft space without reducing the side-by-side list", () => {
+  const list = nodes(tree).find(n => n.props.role === "listbox")!;
+  const classes = String(list.props.className).split(/\s+/);
+  expect(classes).toContain("max-h-20");
+  expect(classes).toContain("md:max-h-48");
+  expect(list.props.style).toMatchObject({ gridRow: "1 / 2", overflowY: "auto" });
+  expect(options()).toHaveLength(3);
+});
