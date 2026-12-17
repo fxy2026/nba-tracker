@@ -854,3 +854,95 @@ it("ends the linked-third draft exception on navigation and preset", async () =>
   preset("LeBron vs Curry"); await settle();
   expect(boxes()).toHaveLength(2);
 });
+
+it.each([0, 1, 2])("offers optional recovery only after 30s for linked slot %s, without losing its slow result", async slot => {
+  const pending = deferred<ReturnType<typeof response>>();
+  fetcher.mockImplementation((url: string) =>
+    searchId(url) === "201939" ? pending.promise : Promise.resolve(response(jordan)));
+  mount(slot === 0 ? "p1=201939&p2=893-1995" : slot === 1 ? "p1=893-1995&p2=201939" : "p1=893-1995&p3=201939"); await settle();
+  const signal: AbortSignal = fetcher.mock.calls.find(([url]) => searchId(url) === "201939")![1].signal;
+  await vi.advanceTimersByTimeAsync(29_999); await settle();
+  expect(boxes()[slot].linkPhase).toBe("loading");
+  await vi.advanceTimersByTimeAsync(1); await settle();
+  expect(boxes()[slot].linkPhase).toBe("slow");
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(signal.aborted).toBe(false);
+  pending.resolve(response(curry)); await settle();
+  expect(boxes()[slot].player).toEqual(curry);
+  expect(boxes()[slot].linkPhase).toBe("idle");
+  expect(replace).not.toHaveBeenCalled();
+});
+
+it("retries one shared canonical lookup, ignores delayed old JSON and stale actions", async () => {
+  const oldBody = deferred<{ data: PlayerData }>();
+  const replacement = deferred<ReturnType<typeof response>>();
+  const player = historicSeasons[0][1];
+  fetcher.mockResolvedValueOnce({ ok: true, json: () => oldBody.promise }).mockReturnValueOnce(replacement.promise);
+  mount("p1=901-1992&p3=787-1992"); await settle();
+  const oldSignal: AbortSignal = fetcher.mock.calls[0][1].signal;
+  await vi.advanceTimersByTimeAsync(20_000); await settle();
+  type(1, "A");
+  await vi.advanceTimersByTimeAsync(10_000); await settle();
+  expect(boxes().map(x => x.linkPhase)).toEqual(["slow", "idle", "slow"]);
+  const fromFirst = boxes()[0].onLinkRetry!, fromThird = boxes()[2].onLinkRetry!;
+  fromThird(); fromFirst(); flush(); await settle();
+  expect(oldSignal.aborted).toBe(true);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(boxes().map(x => x.linkPhase)).toEqual(["loading", "idle", "loading"]);
+  await vi.advanceTimersByTimeAsync(30_000); await settle();
+  fromFirst(); fromThird(); flush(); await settle();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  oldBody.resolve({ data: { ...player, story: "Old discarded result" } }); await settle();
+  expect(boxes()[0].player).toBeNull();
+  replacement.resolve(response(player)); await settle();
+  expect(boxes()[0].player).toEqual(player);
+  expect(boxes()[2].player).toEqual(player);
+  expect(actualURL.search).toBe("?p1=901-1992&p3=787-1992");
+  expect(replace).not.toHaveBeenCalled();
+});
+
+it("keeps the shared clock across swap and history, but drops it on navigation away and unmount", async () => {
+  const original = deferred<ReturnType<typeof response>>();
+  const second = deferred<ReturnType<typeof response>>();
+  fetcher.mockImplementation((url: string) =>
+    searchId(url) !== "201939" ? Promise.resolve(response(jordan)) :
+      fetcher.mock.calls.filter(([u]) => searchId(u) === "201939").length === 1 ? original.promise : second.promise);
+  mount("p1=201939&p2=893-1995"); await settle();
+  await vi.advanceTimersByTimeAsync(18_000);
+  swap(); await settle();
+  navigate("p1=201939&p2=893-1995"); await settle();
+  back(); await settle(); forward(); await settle();
+  await vi.advanceTimersByTimeAsync(12_000); await settle();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(boxes().map(x => x.linkPhase)).toEqual(["slow", "idle", "idle"]);
+  const oldRetry = boxes()[0].onLinkRetry!;
+  navigate("p1=893-1995"); await settle();
+  expect(fetcher.mock.calls[0][1].signal.aborted).toBe(true);
+  back(); await settle();
+  expect(boxes()[0].linkPhase).toBe("loading");
+  oldRetry(); flush(); await settle();
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  const secondSignal: AbortSignal = fetcher.mock.calls[2][1].signal;
+  unmount();
+  expect(secondSignal.aborted).toBe(true);
+  expect(vi.getTimerCount()).toBe(0);
+  original.resolve(response(null)); second.resolve(response(curry));
+  await vi.advanceTimersByTimeAsync(30_000); await settle();
+  expect(runtime.lateSetters).toBe(0);
+});
+
+it("reports a new immediate failure without reusing its old slow action", async () => {
+  const original = deferred<ReturnType<typeof response>>();
+  fetcher.mockReturnValueOnce(original.promise).mockResolvedValueOnce({ ok: false }).mockResolvedValueOnce(response(curry));
+  mount("p1=201939"); await settle();
+  await vi.advanceTimersByTimeAsync(30_000); await settle();
+  const first = boxes()[0].onLinkRetry!;
+  first(); flush(); await settle();
+  expect(boxes()[0].linkPhase).toBe("error");
+  first(); flush(); await settle();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  boxes()[0].onLinkRetry!(); flush(); await settle();
+  expect(boxes()[0].player).toEqual(curry);
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  expect(replace).not.toHaveBeenCalled();
+});

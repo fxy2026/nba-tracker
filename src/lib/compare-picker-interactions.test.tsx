@@ -377,3 +377,82 @@ it.each(["zh", "en"])("exposes third-slot retry and explicit removal as distinct
   expect(onClear).toHaveBeenCalledOnce();
   expect(onLinkRetry).toHaveBeenCalledOnce();
 });
+
+it.each(["zh", "en"])("offers a labeled slow linked-slot recovery independently of draft search in %s", locale => {
+  const onLinkRetry = vi.fn();
+  const onRetry = vi.fn();
+  update({ results: [], query: "", linkPhase: "slow", linkSlot: 2, onLinkRetry, onRetry, isZh: locale === "zh" });
+  const status = nodes(tree).find(n => n.props.id === input().props["aria-describedby"]);
+  expect(status?.props.children).toBe(locale === "zh" ? "仍在载入第 2 位球员…" : "Still loading player 2…");
+  const retry = nodes(tree).find(n => n.type === "button" && n.props["aria-label"] ===
+    (locale === "zh" ? "重试载入第 2 位球员" : "Retry loading player 2"))!;
+  expect(retry).toBeDefined();
+  expect(key("Enter", { repeat: true }).preventDefault).not.toHaveBeenCalled();
+  expect(key("Enter", { nativeEvent: { isComposing: true } }).preventDefault).not.toHaveBeenCalled();
+  expect(key("Enter", { keyCode: 229 }).preventDefault).not.toHaveBeenCalled();
+  expect(onLinkRetry).not.toHaveBeenCalled();
+  const held = { key: "Enter", repeat: true, nativeEvent: { isComposing: false }, preventDefault: vi.fn() };
+  call(retry, "onKeyDown", held);
+  expect(held.preventDefault).toHaveBeenCalledOnce();
+  expect(key("Enter").preventDefault).toHaveBeenCalledOnce();
+  expect(onLinkRetry).toHaveBeenCalledOnce();
+  expect(onRetry).not.toHaveBeenCalled();
+});
+
+it.each([
+  { top: 331, bottom: 375, scroll: 6 },
+  { top: 64, bottom: 108, scroll: -6 },
+  { top: 200, bottom: 244, scroll: 0 },
+  { top: 269, bottom: 313, footerTop: 310, scroll: 9 },
+  { top: 331, bottom: 375, moved: true, scroll: 0 },
+  { top: 331, bottom: 375, pointer: true, scroll: 0 },
+  { top: 331, bottom: 375, input: "wheel", scroll: 0 },
+  { top: 331, bottom: 375, input: "touchmove", scroll: 0 },
+  { top: 331, bottom: 375, input: "keydown", key: "PageUp", scroll: 0 },
+  { top: 331, bottom: 375, input: "keydown", key: "Tab", scroll: 6 },
+  { top: 331, bottom: 375, input: "wheel", synthetic: true, scroll: 6 },
+  { top: 331, bottom: 375, input: "wheel", refocus: true, scroll: 6 },
+])("keeps linked retry focus clear without undoing reading input: %j", ({
+  top, bottom, footerTop, moved, pointer, input, key, synthetic, refocus, scroll: delta,
+}) => {
+  update({ results: [], query: "", linkPhase: "slow", linkSlot: 2, onLinkRetry: vi.fn() });
+  const button = nodes(tree).find(n => n.type === "button" && n.props["aria-label"] === "Retry loading player 2")!;
+  const frames: (() => void)[] = [];
+  const reading = new Map<string, (event: unknown) => void>();
+  const scrollBy = vi.fn();
+  const doc = {
+    activeElement: null as object | null,
+    addEventListener: (type: string, cb: (event: unknown) => void) => reading.set(type, cb),
+    removeEventListener: (type: string) => reading.delete(type),
+    defaultView: {
+      visualViewport: { offsetTop: 0, height: 375 },
+      getComputedStyle: () => ({ outlineWidth: "3px", outlineOffset: "3px" }),
+      requestAnimationFrame: (fn: () => void) => frames.push(fn), scrollBy,
+    },
+    querySelector(selector: string) {
+      if (selector.includes("Main navigation")) return { getBoundingClientRect: () => ({ left: 0, right: 667, top: 0, bottom: 64 }) };
+      if (footerTop !== undefined) return { getBoundingClientRect: () => ({ left: 0, right: 667, top: footerTop, bottom: 375 }) };
+      return null;
+    },
+  };
+  const target = {
+    ownerDocument: doc, addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    matches: (selector: string) => selector === ":focus-visible" && !pointer,
+    getBoundingClientRect: () => ({ top, bottom, left: 600, width: 44, height: 44 }),
+  };
+  doc.activeElement = target;
+  call(button, "onFocus", { currentTarget: target });
+  expect(scrollBy).not.toHaveBeenCalled();
+  if (moved) doc.activeElement = null;
+  if (input) reading.get(input)?.({ type: input, key, isTrusted: !synthetic, deltaX: 0, deltaY: -200 });
+  if (refocus) {
+    call(button, "onBlur", { currentTarget: target });
+    expect(reading.size).toBe(0);
+    call(button, "onFocus", { currentTarget: target });
+  }
+  frames.forEach(callback => callback());
+  if (delta) expect(scrollBy).toHaveBeenCalledExactlyOnceWith({ top: delta, behavior: "instant" });
+  else expect(scrollBy).not.toHaveBeenCalled();
+  call(button, "onBlur", { currentTarget: target });
+  expect(reading.size).toBe(0);
+});
