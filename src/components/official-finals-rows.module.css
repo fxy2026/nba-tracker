@@ -1,0 +1,53 @@
+.playerTable :is(th, td) {
+  overflow-wrap: anywhere;
+}
+
+.minutes {
+  width: 3em;
+}
+
+.metric {
+  width: 2.3em;
+}
+
+.visualKey {
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.visualKey th {
+  padding-block: 0.125rem;
+  font-size: 0.6875rem;
+  font-weight: 400;
+  line-height: 1rem;
+}
+
+.visualKey th:first-child {
+  text-align: start;
+}
+
+.visualKey th::before {
+  content: attr(data-column);
+}
+
+/* Give touch adjustment a real gap between the descriptive surfaces and
+   nearby links. Padding is outside the original player link hit area. */
+.playerTable .beforeLink > :is(th, td) {
+  padding-block-start: 1rem;
+}
+
+.playerTable .afterLink > :is(th, td) {
+  padding-block-end: 1rem;
+}
+
+.playerTable + p {
+  margin-block-start: 1rem;
+}
+
+@media (min-width: 40rem) {
+  /* Back to top only floats at sm and above. Leave room for its right
+     inset, 44px circle and hover scale beyond the table's normal gutter. */
+  .playerTable {
+    width: calc(100% - 2.25rem);
+  }
+}
