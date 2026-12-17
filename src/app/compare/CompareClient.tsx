@@ -69,8 +69,14 @@ export interface PlayerData {
 
 type PlayerSlots = [PlayerData | null, PlayerData | null, PlayerData | null];
 type PlayerIds = [string | null, string | null, string | null];
-type LinkPhase = "idle" | "loading" | "error";
-type PlayerLookup = { controller: AbortController; promise: Promise<PlayerData | null> };
+type LinkPhase = "idle" | "loading" | "slow" | "error";
+const LINK_LOOKUP_WAIT_MS = 30_000;
+type PlayerLookup = {
+  controller: AbortController;
+  promise: Promise<PlayerData | null>;
+  timer?: ReturnType<typeof setTimeout>;
+  slow?: boolean;
+};
 const comparisonPlayerId = (player: PlayerData) => player.iconicId ?? String(player.personId);
 const matchesComparisonPlayerId = (player: PlayerData, id: string) => {
   const { personId, isIconicSeason, seasonYear, season } = player;
@@ -521,6 +527,77 @@ function useDebouncedSearch(query: string, setResults: (r: PlayerData[]) => void
 // Search input + results dropdown shared by all three player slots.
 // `compact` is the deliberate smaller styling for the optional 3rd slot;
 // `onClear` renders the inline Remove button (3rd slot only).
+const LINK_READING_KEYS = new Set(["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown"]);
+
+// Only observe explicit reading input while the link action retains focus,
+// not scroll events: Tab itself can make the browser scroll the document.
+function watchLinkReading(target: HTMLElement, moved: () => void, blurred?: () => void) {
+  const doc = target.ownerDocument;
+  function note(event: Event) {
+    if (!event.isTrusted || event.defaultPrevented || doc.activeElement !== target) return;
+    if (event.type === "keydown") {
+      const key = event as KeyboardEvent;
+      if (key.isComposing || !LINK_READING_KEYS.has(key.key)) return;
+    } else if (event.type === "wheel") {
+      const wheel = event as WheelEvent;
+      if (wheel.ctrlKey || (!wheel.deltaX && !wheel.deltaY)) return;
+    }
+    moved();
+  }
+  function stop() {
+    doc.removeEventListener("wheel", note, true);
+    doc.removeEventListener("touchmove", note, true);
+    doc.removeEventListener("keydown", note);
+    target.removeEventListener("blur", leave);
+  }
+  function leave() {
+    stop();
+    blurred?.();
+  }
+  doc.addEventListener("wheel", note, { capture: true, passive: true });
+  doc.addEventListener("touchmove", note, { capture: true, passive: true });
+  doc.addEventListener("keydown", note);
+  target.addEventListener("blur", leave, { once: true });
+  return stop;
+}
+
+type LinkReading = { button: HTMLButtonElement; moved: boolean; stop: () => void };
+
+// Native Tab can scroll just the border box into view. For the linked
+// retry flow, reveal the complete focus ring without moving a clear target.
+function revealLinkFocus(target: HTMLElement | null, cancelled?: () => boolean) {
+  const doc = target?.ownerDocument;
+  const view = doc?.defaultView;
+  if (!target || !doc || !view) return;
+  let movedOrBlurred = false;
+  const cancelFrame = () => { movedOrBlurred = true; };
+  const stop = cancelled ? undefined : watchLinkReading(target, cancelFrame, cancelFrame);
+  view.requestAnimationFrame(() => {
+    stop?.();
+    if (movedOrBlurred || cancelled?.() || doc.activeElement !== target || !target.matches(":focus-visible")) return;
+    const viewport = view.visualViewport;
+    let top = viewport?.offsetTop ?? 0;
+    let bottom = top + (viewport?.height ?? view.innerHeight);
+    const rect = target.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const center = rect.left + rect.width / 2;
+    const header = doc.querySelector('nav[aria-label="Main navigation"]')?.getBoundingClientRect();
+    const footer = doc.querySelector('nav[aria-label="Mobile navigation"]')?.getBoundingClientRect();
+    if (header && header.left <= center && header.right >= center && header.top <= top && header.bottom > top) {
+      top = header.bottom;
+    }
+    if (footer && footer.left <= center && footer.right >= center && footer.bottom >= bottom && footer.top < bottom) {
+      bottom = footer.top;
+    }
+    const style = view.getComputedStyle(target);
+    const ring = Math.max(0, (parseFloat(style.outlineWidth) || 0) + (parseFloat(style.outlineOffset) || 0));
+    if (rect.height + 2 * ring > bottom - top) return;
+    const delta = rect.top - ring < top ? Math.floor(rect.top - ring - top)
+      : rect.bottom + ring > bottom ? Math.ceil(rect.bottom + ring - bottom) : 0;
+    if (delta) view.scrollBy({ top: delta, behavior: "instant" });
+  });
+}
+
 function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, onQuery, onPick, onClear, searchPhase = "idle", onRetry, linkPhase = "idle", linkSlot, onLinkRetry }: {
   player: PlayerData | null;
   query: string;
@@ -541,6 +618,7 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
   const rootRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const linkReadingRef = useRef<LinkReading | null>(null);
   const [dismissedQuery, setDismissedQuery] = useState<string | null>(null);
   const [highlight, setHighlight] = useState<{ query: string; results: PlayerData[]; index: number } | null>(null);
   // Dismiss the draft, rather than its current result array: a response that
@@ -551,16 +629,55 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
   const displayPhase = hasDraft && !results.length && dismissedQuery !== query ? searchPhase : "idle";
   const retryVisible = displayPhase === "error" && !!onRetry;
   const linked = !player && !query && linkPhase !== "idle";
-  const linkFailed = linked && linkPhase === "error" && !!onLinkRetry;
+  const linkFailed = linkPhase === "error";
+  const linkSlow = linkPhase === "slow";
+  const linkRetryVisible = linked && (linkFailed || linkSlow) && !!onLinkRetry;
   // Leave the right side of the third slot for its separate Remove action.
   // A repeat tap as a link resolves should never land on that action.
   const retryOnLeft = !!onClear;
   const linkNotice = !linked ? "" : isZh
-    ? (linkFailed ? `第 ${linkSlot} 位球员暂未载入。` : `正在载入第 ${linkSlot} 位球员…`)
-    : (linkFailed ? `Player ${linkSlot} has not loaded yet.` : `Loading player ${linkSlot}…`);
-  function retryLink() {
-    if (!linkFailed) return;
+    ? (linkFailed ? `第 ${linkSlot} 位球员暂未载入。` : linkSlow ? `仍在载入第 ${linkSlot} 位球员…` : `正在载入第 ${linkSlot} 位球员…`)
+    : (linkFailed ? `Player ${linkSlot} has not loaded yet.` : linkSlow ? `Still loading player ${linkSlot}…` : `Loading player ${linkSlot}…`);
+  const endLinkReading = useCallback((button: HTMLButtonElement) => {
+    const reading = linkReadingRef.current;
+    if (reading?.button !== button) return false;
+    linkReadingRef.current = null;
+    reading.stop();
+    return reading.moved;
+  }, []);
+  function beginLinkReading(button: HTMLButtonElement) {
+    if (!button.matches(":focus-visible")) return;
+    const reading: LinkReading = {
+      button, moved: false, stop: watchLinkReading(button, () => { reading.moved = true; }),
+    };
+    linkReadingRef.current?.stop();
+    linkReadingRef.current = reading;
+    revealLinkFocus(button, () => reading.moved || linkReadingRef.current !== reading);
+  }
+
+  // If a response removes the focused action, keep focus in that picker.
+  // Neither an unmounted picker nor a user who moved on should regain focus.
+  const linkRetryRef = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return;
+    return () => {
+      const doc = button.ownerDocument;
+      const moved = endLinkReading(button);
+      if (doc.activeElement !== button) return;
+      const keyboard = button.matches(":focus-visible");
+      queueMicrotask(() => {
+        if (inputRef.current?.isConnected && doc.activeElement === doc.body) {
+          const input = inputRef.current;
+          input.focus({ preventScroll: true });
+          if (keyboard && !moved) revealLinkFocus(input);
+        }
+      });
+    };
+  }, [endLinkReading]);
+  function retryLink(keyboard: boolean) {
+    if (!linkRetryVisible) return;
+    const moved = linkReadingRef.current?.moved;
     inputRef.current?.focus({ preventScroll: true });
+    if (keyboard && !moved) revealLinkFocus(inputRef.current);
     onLinkRetry?.();
   }
   const messages = {
@@ -642,9 +759,9 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
           } else if (event.key === "Enter" && retryVisible && !event.repeat) {
             event.preventDefault();
             retrySearch();
-          } else if (event.key === "Enter" && linkFailed && !event.repeat) {
+          } else if (event.key === "Enter" && linkRetryVisible && !event.repeat) {
             event.preventDefault();
-            retryLink();
+            retryLink(true);
           }
         }}
         placeholder={linkNotice ? undefined : placeholder}
@@ -677,11 +794,18 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
       {/* Link status occupies the input row, not a new row. A lookup
           completing between touchstart and touchend must not move other slots. */}
       <p id={`${listId}-link-status`} role="status"
-        className={`pointer-events-none absolute inset-y-0 ${linkFailed ? (retryOnLeft ? "left-16 right-4" : "left-4 right-20") : "left-4 right-4"} flex items-center text-sm text-text-secondary`}
+        className={`pointer-events-none absolute inset-y-0 ${linkRetryVisible ? (retryOnLeft ? "left-16 right-4" : "left-4 right-20") : "left-4 right-4"} flex items-center text-sm text-text-secondary`}
         style={{ gridArea: "1 / 1 / 2 / 2" }}>
         {linkNotice}
       </p>
-      {linkFailed && <button type="button" onClick={retryLink}
+      {linkRetryVisible && <button ref={linkRetryRef} type="button" onClick={event => retryLink(event.detail === 0 && event.currentTarget.matches(":focus-visible"))}
+        onFocus={event => beginLinkReading(event.currentTarget)}
+        onBlur={event => endLinkReading(event.currentTarget)}
+        onKeyDown={event => {
+          if (event.key === "Tab" && event.shiftKey) revealLinkFocus(inputRef.current);
+          if ((event.key === "Enter" || event.key === " ") &&
+              (event.repeat || event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
+        }}
         aria-label={isZh ? `重试载入第 ${linkSlot} 位球员` : `Retry loading player ${linkSlot}`}
         className={`absolute ${retryOnLeft ? "left-1" : "right-1"} top-1/2 min-h-11 min-w-11 -translate-y-1/2 rounded-lg px-2 text-sm font-semibold text-accent underline underline-offset-4`}
         style={{ gridArea: "1 / 1 / 2 / 2" }}>
@@ -758,12 +882,13 @@ export default function ComparePage() {
   const incomingQuery = searchParams.toString();
   const selectedRef = useRef<PlayerSlots>([player1, player2, player3]);
   const requestedIdsRef = useRef<PlayerIds>([null, null, null]);
-  const [linkSlots, setLinkSlots] = useState<{ ids: PlayerIds; failed: ReadonlySet<string> }>(
-    { ids: [null, null, null], failed: new Set() },
+  const [linkSlots, setLinkSlots] = useState<{ ids: PlayerIds; failed: ReadonlyMap<string, PlayerLookup> }>(
+    { ids: [null, null, null], failed: new Map() },
   );
   const knownPlayersRef = useRef(new Map<string, PlayerData>());
   const lookupsRef = useRef(new Map<string, PlayerLookup>());
-  const attemptedIdsRef = useRef(new Set<string>());
+  const attemptedIdsRef = useRef(new Map<string, PlayerLookup>());
+  const [slowLookups, setSlowLookups] = useState<ReadonlyMap<string, PlayerLookup>>(() => new Map());
   const generationRef = useRef(0);
   const writtenQueryRef = useRef<string | null>(null);
   const { toast } = useToast();
@@ -777,6 +902,17 @@ export default function ComparePage() {
     setPlayer1(players[0]); setPlayer2(players[1]); setPlayer3(players[2]);
   }, []);
 
+  const forgetLookup = useCallback((id: string, lookup: PlayerLookup) => {
+    clearTimeout(lookup.timer);
+    lookupsRef.current.delete(id);
+    if (lookup.slow) setSlowLookups(previous => {
+      if (previous.get(id) !== lookup) return previous;
+      const next = new Map(previous);
+      next.delete(id);
+      return next;
+    });
+  }, []);
+
   // Keep unresolved IDs as well as displayed records. Editing one slot while
   // another loads must not silently remove the other player from the URL.
   const resolvePlayers = useCallback((ids: PlayerIds, available: PlayerSlots) => {
@@ -788,8 +924,8 @@ export default function ComparePage() {
     const lookupIds = ids.map(id => id && canonicalIconicSeasonId(id));
     for (const [id, lookup] of lookupsRef.current) {
       if (!lookupIds.includes(id)) {
+        forgetLookup(id, lookup);
         lookup.controller.abort();
-        lookupsRef.current.delete(id);
       }
     }
     const resolve = (id: string | null): Promise<PlayerData | null> => {
@@ -798,14 +934,20 @@ export default function ComparePage() {
       if (known) return Promise.resolve(known);
       const pending = lookupsRef.current.get(id);
       if (pending) {
-        attemptedIdsRef.current.add(id);
+        attemptedIdsRef.current.set(id, pending);
         return pending.promise;
       }
       // A failed unchanged slot must not retry on each keystroke in another.
       if (attemptedIdsRef.current.has(id)) return Promise.resolve(null);
-      attemptedIdsRef.current.add(id);
       const controller = new AbortController();
       const lookup: PlayerLookup = { controller, promise: Promise.resolve(null) };
+      lookupsRef.current.set(id, lookup);
+      attemptedIdsRef.current.set(id, lookup);
+      lookup.timer = setTimeout(() => {
+        if (lookupsRef.current.get(id) !== lookup || controller.signal.aborted) return;
+        lookup.slow = true;
+        setSlowLookups(previous => new Map(previous).set(id, lookup));
+      }, LINK_LOOKUP_WAIT_MS);
       lookup.promise = (async () => {
         try {
           const res = await fetch(`/api/search?id=${encodeURIComponent(id)}&context=1`, { signal: controller.signal });
@@ -816,15 +958,18 @@ export default function ComparePage() {
           return json.data;
         } catch { return null; }
         finally {
-          if (lookupsRef.current.get(id) === lookup) lookupsRef.current.delete(id);
+          if (lookupsRef.current.get(id) === lookup) forgetLookup(id, lookup);
         }
       })();
-      lookupsRef.current.set(id, lookup);
       return lookup.promise;
     };
     const jobs = lookupIds.map(resolve);
-    const failed = new Set(lookupIds.filter((id): id is string =>
-      !!id && attemptedIdsRef.current.has(id) && !lookupsRef.current.has(id) && !knownPlayersRef.current.has(id)));
+    const failed = new Map<string, PlayerLookup>();
+    for (const id of lookupIds) {
+      if (!id || lookupsRef.current.has(id) || knownPlayersRef.current.has(id)) continue;
+      const attempt = attemptedIdsRef.current.get(id);
+      if (attempt) failed.set(id, attempt);
+    }
     setLinkSlots({ ids, failed });
     jobs.forEach((job, index) => void job.then(player => {
       if (generation !== generationRef.current || !ids[index]) return;
@@ -836,11 +981,12 @@ export default function ComparePage() {
         applyPlayers(next);
       } else {
         const id = lookupIds[index];
-        if (id) setLinkSlots(previous => previous.ids === ids && !previous.failed.has(id)
-          ? { ids, failed: new Set([...previous.failed, id]) } : previous);
+        const attempt = id && attemptedIdsRef.current.get(id);
+        if (id && attempt) setLinkSlots(previous => previous.ids === ids && !previous.failed.has(id)
+          ? { ids, failed: new Map(previous.failed).set(id, attempt) } : previous);
       }
     }));
-  }, [applyPlayers]);
+  }, [applyPlayers, forgetLookup]);
 
   // Incoming navigation owns the slots. Only explicit edits write history;
   // an old selection can never reflect over a Back/Forward destination.
@@ -863,7 +1009,10 @@ export default function ComparePage() {
 
   useEffect(() => () => {
     ++generationRef.current;
-    for (const lookup of lookupsRef.current.values()) lookup.controller.abort();
+    for (const lookup of lookupsRef.current.values()) {
+      clearTimeout(lookup.timer);
+      lookup.controller.abort();
+    }
     lookupsRef.current.clear();
   }, []);
 
@@ -892,14 +1041,24 @@ export default function ComparePage() {
 
   function linkPhase(slot: 0 | 1 | 2, selected: PlayerData | null): LinkPhase {
     const id = linkSlots.ids[slot];
-    return !id || selected ? "idle" : linkSlots.failed.has(canonicalIconicSeasonId(id)) ? "error" : "loading";
+    if (!id || selected) return "idle";
+    const canonicalId = canonicalIconicSeasonId(id);
+    if (linkSlots.failed.has(canonicalId)) return "error";
+    return slowLookups.has(canonicalId) ? "slow" : "loading";
   }
   function retryLinkedSlot(slot: 0 | 1 | 2) {
     const ids = requestedIdsRef.current, rawId = ids[slot];
     if (!rawId || rawId !== linkSlots.ids[slot] || selectedRef.current[slot] ||
         comparisonQuery(ids) !== comparisonQuery(comparisonIds(window.location.search))) return;
     const id = canonicalIconicSeasonId(rawId);
-    if (!linkSlots.failed.has(id) || lookupsRef.current.has(id) || knownPlayersRef.current.has(id)) return;
+    const awaiting = lookupsRef.current.get(id);
+    const failed = linkSlots.failed.get(id);
+    if (knownPlayersRef.current.has(id)) return;
+    if (awaiting) {
+      if (slowLookups.get(id) !== awaiting || !awaiting.slow) return;
+      forgetLookup(id, awaiting);
+      awaiting.controller.abort();
+    } else if (!failed || attemptedIdsRef.current.get(id) !== failed) return;
     attemptedIdsRef.current.delete(id);
     resolvePlayers(ids, selectedRef.current);
   }
