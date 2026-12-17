@@ -1,12 +1,90 @@
 import { NextResponse } from "next/server";
 import { getPlayerIndexSnapshot } from "@/lib/api";
-import { expandQuery } from "@/lib/playerAliases";
+import { expandQuery, PLAYER_ALIASES } from "@/lib/playerAliases";
 import { normalizePlayerSearchText } from "@/lib/player-search-text";
 import { TEAM_META } from "@/lib/teams";
 import { teamCodeForChineseScoreName } from "@/lib/score-team-presentation";
 import { ALL_TIME_LEADERS } from "@/lib/allTimeLeaders";
-import { ICONIC_SEASONS, findIconicSeason } from "@/lib/iconicSeasons";
+import { ICONIC_SEASONS, findIconicSeason, type IconicSeason } from "@/lib/iconicSeasons";
 import { getAccolades } from "@/lib/playerAccolades";
+
+const queryCacheHeaders = { "Cache-Control": "public, s-maxage=60, stale-while-revalidate=300" };
+
+function qualifiedSeasonQuery(q: string) {
+  // Capture an entire numeric range, including a malformed one, before
+  // validating it. Falling back to the ordinary search could return other players.
+  const leading = q.match(/^(\d{4}[\d ‐‑‒–—−/-]*)(\p{L}.*)$/u);
+  const trailing = q.match(/^(\p{L}.*?)(\d{4}[\d ‐‑‒–—−/-]*)$/u);
+  const range = leading?.[1] ?? trailing?.[2];
+  const name = leading?.[2] ?? trailing?.[1]?.trimEnd();
+  if (!range || !name) return null;
+
+  const normalizedRange = range.trim().replace(/ ?[‐‑‒–—−/-] ?/gu, "-");
+  const parsed = normalizedRange.match(/^(\d{4})(?:-(\d{2}|\d{4}))?$/u);
+  if (!parsed) return { name, startYear: 0, season: undefined };
+
+  const startYear = Number(parsed[1]);
+  const end = parsed[2];
+  if (!end) return { name, startYear, season: null };
+  const nextYear = String(startYear + 1).padStart(4, "0");
+  const shortEnd = nextYear.slice(-2);
+  const season = end === shortEnd || end === nextYear ? `${parsed[1]}-${shortEnd}` : undefined;
+  return { name, startYear, season };
+}
+
+function matchesSeasonPlayer(name: string, full: string) {
+  const [first, ...rest] = full.split(" ");
+  if (name === `${rest.join(" ")} ${first}`) return true;
+  // Match each word in the requested name, as one phrase. Alias expansions
+  // only apply to the whole input, never to a token inside a different name.
+  const words = ` ${full.replaceAll("-", " ")} `;
+  const matches = (term: string) => words.includes(` ${term.replaceAll("-", " ")} `);
+  const alias = Object.hasOwn(PLAYER_ALIASES, name) ? PLAYER_ALIASES[name] : undefined;
+  return matches(name) || (alias !== undefined && matches(normalizePlayerSearchText(alias)));
+}
+
+function toSeasonResult(s: IconicSeason) {
+  const [firstName, ...rest] = s.name.split(" ");
+  const team = TEAM_META[s.team];
+  return {
+    // composite id so two seasons of the same player don't collide
+    personId: s.personId,
+    firstName,
+    lastName: rest.join(" "),
+    teamAbbr: s.team,
+    teamId: team?.teamId ?? 0,
+    teamName: team?.name ?? "",
+    teamCity: team?.city ?? "",
+    jersey: "",
+    position: "",
+    pts: s.ppg,
+    reb: s.rpg,
+    ast: s.apg,
+    spg: s.spg,
+    bpg: s.bpg,
+    fgPct: s.fgPct,
+    tpPct: s.tpPct,
+    ftPct: s.ftPct,
+    // Playoff per-game from the same season
+    playoffPpg: s.playoffPpg,
+    playoffRpg: s.playoffRpg,
+    playoffApg: s.playoffApg,
+    playoffGp: s.playoffGp,
+    isIconicSeason: true as const,
+    iconicId: s.id,
+    season: s.season,
+    seasonYear: s.seasonYear,
+    styles: s.styles,
+    story: s.story,
+    storyZh: s.storyZh,
+    mvp: s.mvp,
+    champion: s.champion,
+    finalsMvp: s.finalsMvp,
+    dpoy: s.dpoy,
+    scoringTitle: s.scoringTitle,
+    accolades: getAccolades(s.personId) ?? undefined,
+  };
+}
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
@@ -123,6 +201,20 @@ export async function GET(request: Request) {
     return NextResponse.json({ data: [] });
   }
 
+  const qualified = qualifiedSeasonQuery(q);
+  if (qualified) {
+    const { name, season, startYear } = qualified;
+    const records = season === undefined ? [] : ICONIC_SEASONS
+      .filter((entry) => (season === null
+        ? entry.seasonYear === startYear || entry.seasonYear === startYear - 1
+        : entry.season === season)
+        && matchesSeasonPlayer(name, normalizePlayerSearchText(entry.name)))
+      .sort((a, b) => b.seasonYear - a.seasonYear)
+      .slice(0, 10)
+      .map(toSeasonResult);
+    return NextResponse.json({ data: records }, { headers: queryCacheHeaders });
+  }
+
   try {
     const snapshot = await Promise.race([
       getPlayerIndexSnapshot(),
@@ -206,10 +298,7 @@ export async function GET(request: Request) {
         };
       });
 
-    // Iconic single-season snapshots — queries like "2016 lebron", "curry
-    // 2015", "1996 jordan" or just "harden" (after seeing the entry) resolve
-    // to a specific historic campaign with its trophy + narrative metadata.
-    // Match by name OR season year OR season string.
+    // Preserve historic suggestions for an unqualified name or season alone.
     const lowerQ = q.toLowerCase();
     const queryNum = parseInt(q, 10);
     const seasonResults = exactTeam ? [] : ICONIC_SEASONS
@@ -222,52 +311,9 @@ export async function GET(request: Request) {
         return nameMatches || yearMatches || seasonStrMatches;
       })
       .slice(0, 10)
-      .map((s) => {
-        const [firstName, ...rest] = s.name.split(" ");
-        const team = TEAM_META[s.team];
-        return {
-          // composite id so two seasons of the same player don't collide
-          personId: s.personId,
-          firstName,
-          lastName: rest.join(" "),
-          teamAbbr: s.team,
-          teamId: team?.teamId ?? 0,
-          teamName: team?.name ?? "",
-          teamCity: team?.city ?? "",
-          jersey: "",
-          position: "",
-          pts: s.ppg,
-          reb: s.rpg,
-          ast: s.apg,
-          spg: s.spg,
-          bpg: s.bpg,
-          fgPct: s.fgPct,
-          tpPct: s.tpPct,
-          ftPct: s.ftPct,
-          // Playoff per-game from the same season
-          playoffPpg: s.playoffPpg,
-          playoffRpg: s.playoffRpg,
-          playoffApg: s.playoffApg,
-          playoffGp: s.playoffGp,
-          isIconicSeason: true as const,
-          iconicId: s.id,
-          season: s.season,
-          seasonYear: s.seasonYear,
-          styles: s.styles,
-          story: s.story,
-          storyZh: s.storyZh,
-          mvp: s.mvp,
-          champion: s.champion,
-          finalsMvp: s.finalsMvp,
-          dpoy: s.dpoy,
-          scoringTitle: s.scoringTitle,
-          accolades: getAccolades(s.personId) ?? undefined,
-        };
-      });
+      .map(toSeasonResult);
 
-    return NextResponse.json({ data: [...results, ...legendResults, ...seasonResults] }, {
-      headers: { "Cache-Control": "public, s-maxage=60, stale-while-revalidate=300" },
-    });
+    return NextResponse.json({ data: [...results, ...legendResults, ...seasonResults] }, { headers: queryCacheHeaders });
   } catch {
     return NextResponse.json({ error: "Search failed" }, { status: 500, headers: { "Cache-Control": "no-store" } });
   }
