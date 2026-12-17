@@ -826,7 +826,10 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
           ref={listRef}
           role="listbox"
           aria-label={placeholder}
-          className="z-50 top-full mt-1 w-full glass-tile shadow-xl max-h-48"
+          className="z-50 top-full mt-1 w-full glass-tile shadow-xl max-h-20 md:max-h-48"
+          // Stack into the space already reserved for draft feedback and the
+          // start of the gap, so a late list can't cover the next control.
+          // Keep the taller list when the first two pickers sit side by side.
           // Position against row one (the input), not the reserved feedback row.
           // Unlayered glass-tile relative/hidden rules override Tailwind utilities.
           style={{ position: "absolute", gridRow: "1 / 2", gridColumn: "1 / 2", insetInline: 0, overflowY: "auto" }}
@@ -837,7 +840,7 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => pickPlayer(p)}
               className={`w-full flex items-center gap-2 px-3 py-2 hover:bg-bg-hover text-left text-sm ${index === activeIndex ? "bg-bg-hover" : ""}`}>
-              <span className="font-medium">{p.firstName} {p.lastName}</span>
+              <span className="font-medium max-md:min-w-0 max-md:[overflow-wrap:anywhere]">{p.firstName} {p.lastName}</span>
               {p.isIconicSeason ? (
                 <span className="text-[9px] font-mono tabular-nums px-1.5 py-0.5 rounded-full bg-accent/15 text-accent">
                   {p.season}
