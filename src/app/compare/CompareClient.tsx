@@ -629,10 +629,11 @@ function compareImeCandidateKey(event: Pick<KeyboardEvent, "key" | "code" | "alt
   return digit !== undefined && (key === digit || key === "Process");
 }
 
-function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, onQuery, onPick, onClear, earlyDraft = null, onEarlyDraft, acceptEarlyDraft, earlyLinkLocked, searchPhase = "idle", onRetry, linkPhase = "idle", linkSlot, onLinkRetry }: {
+function PlayerSearchBox({ player, query, results, preferredPlayerId, placeholder, isZh, compact, onQuery, onPick, onClear, earlyDraft = null, onEarlyDraft, acceptEarlyDraft, earlyLinkLocked, searchPhase = "idle", onRetry, linkPhase = "idle", linkSlot, onLinkRetry }: {
   player: PlayerData | null;
   query: string;
   results: PlayerData[];
+  preferredPlayerId?: number | null;
   placeholder: string;
   isZh: boolean;
   compact?: boolean;
@@ -660,7 +661,7 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
   });
   const linkReadingRef = useRef<LinkReading | null>(null);
   const [dismissedQuery, setDismissedQuery] = useState<string | null>(null);
-  const [highlight, setHighlight] = useState<{ query: string; results: PlayerData[]; index: number } | null>(null);
+  const [highlight, setHighlight] = useState<{ query: string; results: PlayerData[]; preferredIndex: number; index: number } | null>(null);
   // Dismiss the draft, rather than its current result array: a response that
   // arrives after Escape/outside click must not reopen the same suggestions.
   // A new preset query still opens automatically, as it did before.
@@ -784,8 +785,17 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
     inputRef.current?.focus();
     onRetry?.();
   }
-  const activeIndex = isOpen && highlight?.query === query && highlight.results === results ? highlight.index : -1;
-  const optionId = (index: number) => `${listId}-${comparisonPlayerId(results[index])}`;
+  // Raise only the plain ID explicitly requested by this preset. Keep the
+  // returned record (including its provenance) and every other row in order.
+  const preferredIndex = preferredPlayerId == null ? -1 : results.findIndex(
+    row => row.personId === preferredPlayerId && !row.iconicId && !row.isIconicSeason,
+  );
+  const options = preferredIndex > 0
+    ? [results[preferredIndex], ...results.slice(0, preferredIndex), ...results.slice(preferredIndex + 1)]
+    : results;
+  const activeIndex = isOpen && highlight?.query === query && highlight.results === results &&
+    highlight.preferredIndex === preferredIndex ? highlight.index : -1;
+  const optionId = (index: number) => `${listId}-${comparisonPlayerId(options[index])}`;
   const dismiss = useCallback(() => {
     setDismissedQuery(query);
     setHighlight(null);
@@ -961,10 +971,10 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
             const index = event.key === "ArrowDown"
               ? (activeIndex + 1) % results.length
               : (activeIndex < 0 ? results.length - 1 : (activeIndex - 1 + results.length) % results.length);
-            setHighlight({ query, results, index });
+            setHighlight({ query, results, preferredIndex, index });
           } else if (event.key === "Enter" && activeIndex >= 0) {
             event.preventDefault();
-            pickPlayer(results[activeIndex]);
+            pickPlayer(options[activeIndex]);
           } else if (event.key === "Enter" && retryVisible && !event.repeat) {
             event.preventDefault();
             retrySearch();
@@ -1061,7 +1071,7 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
           // Unlayered glass-tile relative/hidden rules override Tailwind utilities.
           style={{ position: "absolute", gridRow: "1 / 2", gridColumn: "1 / 2", insetInline: 0, overflowY: "auto" }}
         >
-          {results.map((p, index) => (
+          {options.map((p, index) => (
             <button key={comparisonPlayerId(p)} id={optionId(index)} type="button" role="option"
               aria-selected={index === activeIndex} tabIndex={-1}
               onMouseDown={(event) => event.preventDefault()}
@@ -1107,6 +1117,10 @@ export default function ComparePage() {
   const [radarMode, setRadarMode] = useState<"RS" | "PO">("RS");
   // Reapplying a preset is a fresh search intent, even if its text is unchanged.
   const [presetRevision, setPresetRevision] = useState(0);
+  const [preferredPlayers, setPreferredPlayers] = useState<readonly [number | null, number | null]>([null, null]);
+  const clearPreferredPlayer = (slot: 0 | 1) => setPreferredPlayers(current =>
+    current[slot] === null ? current : slot === 0 ? [null, current[1]] : [current[0], null],
+  );
   const activatedPresetRef = useRef<HTMLButtonElement | null>(null);
   useLayoutEffect(() => {
     const button = activatedPresetRef.current;
@@ -1248,6 +1262,7 @@ export default function ComparePage() {
     const available: PlayerSlots = ids.map(id => id ? knownPlayersRef.current.get(canonicalIconicSeasonId(id)) ?? null : null) as PlayerSlots;
     // A new URL replaces the old comparison and its autocomplete drafts.
     setQuery1(""); setQuery2(""); setQuery3(""); setEditingLinkedThird(false);
+    setPreferredPlayers([null, null]);
     setResults1([]); setResults2([]); setResults3([]);
     resolvePlayers(ids, available);
   }, [incomingQuery, resolvePlayers]);
@@ -1416,19 +1431,20 @@ export default function ComparePage() {
             player={player1}
             query={query1}
             results={results1}
+            preferredPlayerId={preferredPlayers[0]}
             searchPhase={search1.phase}
             onRetry={search1.retry}
             earlyDraft={earlyDrafts[0]}
             acceptEarlyDraft={!attachmentReady && !incomingIds[0]}
             earlyLinkLocked={!attachmentReady && !!incomingIds[0]}
-            onEarlyDraft={value => { holdEarlyDraft(0, value); setQuery1(""); setResults1([]); }}
+            onEarlyDraft={value => { clearPreferredPlayer(0); holdEarlyDraft(0, value); setQuery1(""); setResults1([]); }}
             linkSlot={1}
             linkPhase={linkPhase(0, player1)}
             onLinkRetry={() => retryLinkedSlot(0)}
             placeholder={t.comparePage.searchPlayer1}
             isZh={isZh}
-            onQuery={(q) => { holdEarlyDraft(0, null); setQuery1(q); setResults1([]); selectPlayer(0, null); }}
-            onPick={(p) => { selectPlayer(0, p); setResults1([]); setQuery1(""); }}
+            onQuery={(q) => { clearPreferredPlayer(0); holdEarlyDraft(0, null); setQuery1(q); setResults1([]); selectPlayer(0, null); }}
+            onPick={(p) => { clearPreferredPlayer(0); selectPlayer(0, p); setResults1([]); setQuery1(""); }}
           />
         </div>
 
@@ -1438,6 +1454,7 @@ export default function ComparePage() {
             onClick={() => {
               const tempQ = query1;
               setEarlyDrafts(([first, second]) => [second, first]);
+              setPreferredPlayers(([first, second]) => [second, first]);
               const [first, second, third] = selectedRef.current;
               const [firstId, secondId, thirdId] = requestedIdsRef.current;
               commitPlayers([second, first, third], [secondId, firstId, thirdId]);
@@ -1460,19 +1477,20 @@ export default function ComparePage() {
             player={player2}
             query={query2}
             results={results2}
+            preferredPlayerId={preferredPlayers[1]}
             searchPhase={search2.phase}
             onRetry={search2.retry}
             earlyDraft={earlyDrafts[1]}
             acceptEarlyDraft={!attachmentReady && !incomingIds[1]}
             earlyLinkLocked={!attachmentReady && !!incomingIds[1]}
-            onEarlyDraft={value => { holdEarlyDraft(1, value); setQuery2(""); setResults2([]); }}
+            onEarlyDraft={value => { clearPreferredPlayer(1); holdEarlyDraft(1, value); setQuery2(""); setResults2([]); }}
             linkSlot={2}
             linkPhase={linkPhase(1, player2)}
             onLinkRetry={() => retryLinkedSlot(1)}
             placeholder={t.comparePage.searchPlayer2}
             isZh={isZh}
-            onQuery={(q) => { holdEarlyDraft(1, null); setQuery2(q); setResults2([]); selectPlayer(1, null); }}
-            onPick={(p) => { selectPlayer(1, p); setResults2([]); setQuery2(""); }}
+            onQuery={(q) => { clearPreferredPlayer(1); holdEarlyDraft(1, null); setQuery2(q); setResults2([]); selectPlayer(1, null); }}
+            onPick={(p) => { clearPreferredPlayer(1); selectPlayer(1, p); setResults2([]); setQuery2(""); }}
           />
         </div>
       </div>
@@ -1516,14 +1534,14 @@ export default function ComparePage() {
         <p className="text-xs text-text-secondary font-medium mb-2">{t.comparePage.popularMatchups}</p>
         <div className="flex flex-wrap gap-2">
           {[
-            { label: "LeBron vs Curry", q1: "LeBron", q2: "Curry" },
+            { label: "LeBron vs Curry", q1: "LeBron", q2: "Curry", preferred: [2544, 201939] as const },
             { label: "Jokic vs Embiid", q1: "Jokic", q2: "Embiid" },
             { label: "Luka vs SGA", q1: "Luka", q2: "Gilgeous" },
             { label: "'16 LeBron vs '18 Harden", q1: "2015 LeBron", q2: "2017 Harden" },
             { label: "'62 Wilt vs '96 Jordan", q1: "1961 Wilt", q2: "1995 Jordan" },
             { label: "'16 Curry vs '17 Westbrook", q1: "2015 Curry", q2: "2016 Westbrook" },
             { label: "'19 Kawhi vs '20 LeBron", q1: "2018 Kawhi", q2: "2019 LeBron" },
-            { label: "Jordan vs Kobe", q1: "Jordan", q2: "Kobe" },
+            { label: "Jordan vs Kobe", q1: "Jordan", q2: "Kobe", preferred: [893, 977] as const },
             { label: "MJ '88 vs Hakeem '94", q1: "1987 Jordan", q2: "1993 Hakeem" },
           ].map((preset) => (
             <button
@@ -1532,6 +1550,7 @@ export default function ComparePage() {
                 activatedPresetRef.current = event.isTrusted && event.detail === 0
                   ? event.currentTarget : null;
                 setPresetRevision(revision => revision + 1);
+                setPreferredPlayers(preset.preferred ?? [null, null]);
                 setEarlyDrafts([null, null]);
                 if (query1 !== preset.q1) setResults1([]);
                 if (query2 !== preset.q2) setResults2([]);
