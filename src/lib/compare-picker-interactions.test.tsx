@@ -75,7 +75,7 @@ import CompareClient, { type PlayerData } from '@/app/compare/CompareClient';
 type BoxProps = {
   player: PlayerData | null; query: string; results: PlayerData[]; placeholder: string;
   isZh: boolean; compact?: boolean; searchPhase?: string; onRetry?: () => void;
-  linkPhase?: string; linkSlot?: number; onLinkRetry?: () => void;
+  preferredPlayerId?: number | null; linkPhase?: string; linkSlot?: number; onLinkRetry?: () => void;
   earlyDraft?: string | null; onEarlyDraft?: (value: string) => void; acceptEarlyDraft?: boolean;
   onPick: (p: PlayerData) => void;
   onQuery: (q: string) => void; onClear?: () => void;
@@ -728,4 +728,36 @@ it.each([
   call(preset, "onClick", { currentTarget: target, detail, isTrusted: trusted });
   expect(scrollBy.mock.calls).toEqual(delta ? [[{ top: delta, behavior: "instant" }]] : []);
   expect(doc.activeElement).toBe(focused ? target : field);
+});
+
+it('prioritizes only the requested plain ID, with the same option used for highlight and selection', () => {
+  const source = [seth, season, curry];
+  update({ results: source, preferredPlayerId: curry.personId });
+  const order = () => options().map(option => option.props.id);
+  expect(order()).toEqual(['compare-picker-test-201939', 'compare-picker-test-203552', 'compare-picker-test-201939-2015']);
+  expect(source).toEqual([seth, season, curry]);
+  key('ArrowDown');
+  expect(input().props['aria-activedescendant']).toBe(order()[0]);
+  key('Enter');
+  expect(props.onPick).toHaveBeenCalledExactlyOnceWith(curry);
+});
+
+it('never promotes a season or fabricates the preferred plain ID when absent', () => {
+  update({ results: [seth, season], preferredPlayerId: curry.personId });
+  expect(options().map(option => option.props.id)).toEqual(['compare-picker-test-203552', 'compare-picker-test-201939-2015']);
+  key('ArrowDown'); key('Enter');
+  expect(props.onPick).toHaveBeenCalledExactlyOnceWith(seth);
+});
+
+it('invalidates a highlighted row when intent changes even if the result array is unchanged', () => {
+  const sameRows = [seth, curry, season];
+  update({ results: sameRows, preferredPlayerId: curry.personId });
+  key('ArrowDown');
+  expect(input().props['aria-activedescendant']).toBe('compare-picker-test-201939');
+  update({ results: sameRows, preferredPlayerId: null });
+  expect(input().props['aria-activedescendant']).toBeUndefined();
+  key('Enter');
+  expect(props.onPick).not.toHaveBeenCalled();
+  key('ArrowDown'); key('Enter');
+  expect(props.onPick).toHaveBeenCalledExactlyOnceWith(seth);
 });

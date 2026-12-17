@@ -76,7 +76,7 @@ vi.mock('@/components/ToastProvider', () => ({ useToast: () => ({ toast: runtime
 import CompareClient, { ThreeWayCompare, type PlayerData } from '@/app/compare/CompareClient';
 
 type BoxProps = {
-  linkPhase?: string; onLinkRetry?: () => void;
+  preferredPlayerId?: number | null; linkPhase?: string; onLinkRetry?: () => void;
   earlyDraft?: string | null; onEarlyDraft?: (value: string) => void;
   searchPhase?: string; onRetry?: () => void;
   player: PlayerData | null; query: string; results: PlayerData[]; compact?: boolean;
@@ -1001,4 +1001,72 @@ it("moves an early name and a linked lookup without conflating either slot ident
   expect(boxes()[1].player).toBe(jordan);
   expect(boxes()[0].player).toBeNull();
   expect(boxes()[0].earlyDraft).toBe("private draft");
+});
+
+it('scopes first choices to explicit draft intent and carries only the unpicked draft during swap', async () => {
+  const preferred = () => boxes().slice(0, 2).map(box => box.preferredPlayerId ?? null);
+  const kobe: PlayerData = { ...curry, personId: 977, firstName: 'Kobe', lastName: 'Bryant' };
+  fetcher.mockResolvedValue({ ok: true, json: async () => ({ data: [kobe, curry] }) });
+  mount(); await settle();
+  type(0, 'Jordan'); await vi.advanceTimersByTimeAsync(300); await settle();
+  expect(preferred()).toEqual([null, null]);
+  preset('Jordan vs Kobe'); preset('Jordan vs Kobe'); await settle();
+  expect(preferred()).toEqual([893, 977]);
+  expect(actualURL.search).toBe('');
+  await vi.advanceTimersByTimeAsync(300); await settle();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  type(0, 'Jorda'); type(0, 'Jordan'); await settle();
+  expect(preferred()).toEqual([null, 977]);
+  pick(0, curry); await settle();
+  swap(); await settle();
+  expect(preferred()).toEqual([977, null]);
+  expect(ids().slice(0, 2)).toEqual([null, 201939]);
+  type(1, 'Curry'); await settle();
+  expect(preferred()).toEqual([977, null]);
+  navigate(pairA); await settle();
+  expect(preferred()).toEqual([null, null]);
+  back(); await settle();
+  expect(preferred()).toEqual([null, null]);
+  forward(); await settle();
+  expect(preferred()).toEqual([null, null]);
+});
+
+it.each([
+  ['Jordan vs Kobe', 893, 977], ['LeBron vs Curry', 2544, 201939],
+  ['Jokic vs Embiid', null, null], ['Luka vs SGA', null, null],
+  ["'16 LeBron vs '18 Harden", null, null], ["'62 Wilt vs '96 Jordan", null, null],
+  ["'16 Curry vs '17 Westbrook", null, null], ["'19 Kawhi vs '20 LeBron", null, null],
+  ["MJ '88 vs Hakeem '94", null, null],
+] as const)('assigns only the explicit plain-player intent for %s', async (label, first, second) => {
+  mount(); await settle(); preset(label); await settle();
+  expect(boxes().map(box => box.preferredPlayerId ?? null)).toEqual([first, second]);
+  expect(actualURL.search).toBe('');
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
+it('keeps matching preset preference on retry but never lets an old response restore cleared intent', async () => {
+  const deferredJordan = deferred<{ data: PlayerData[] }>();
+  const late = { ...jordan, iconicId: undefined, isIconicSeason: false };
+  const simpleRows = async (data: PlayerData[]) => ({ ok: true, json: async () => ({ data }) });
+  let kobeQueries = 0;
+  fetcher.mockImplementation(async (url: string) => {
+    const name = new URL(url, 'https://example.test').searchParams.get('q');
+    if (name === 'Jordan') return { ok: true, json: () => deferredJordan.promise };
+    if (name === 'Kobe') return ++kobeQueries === 1 ? { ok: false } : simpleRows([late]);
+    return simpleRows([]);
+  });
+  mount(); await settle(); preset('Jordan vs Kobe');
+  await vi.advanceTimersByTimeAsync(300); await settle();
+  expect(boxes()[1].searchPhase).toBe('error');
+  const stale = fetcher.mock.calls.find(([url]) => url.includes('Jordan'))![1].signal as AbortSignal;
+  boxes()[1].onRetry!(); flush();
+  await vi.advanceTimersByTimeAsync(300); await settle();
+  expect(boxes()[1].preferredPlayerId).toBe(977);
+  expect(kobeQueries).toBe(2);
+  type(0, 'Curry');
+  deferredJordan.resolve({ data: [late] }); await settle();
+  expect(stale.aborted).toBe(true);
+  expect(boxes()[0].preferredPlayerId).toBeNull();
+  expect(boxes()[0].results).toEqual([]);
+  expect(actualURL.search).toBe('');
 });
