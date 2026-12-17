@@ -462,3 +462,19 @@ it("re-registers the confirmed recheck against current competition, not a fabric
     expect(recheckedCardForPlayerLink({ ...slate, games: [{ ...card, sourceUrl: "https://www.espn.com/nba/game/_/gameId/1" }] }, identity, game)).toBeNull();
   } finally { vi.useRealTimers(); }
 });
+
+it.each([true, false])("adds each team's non-interactive visual column key at its own tail (zh=%s)", zh => {
+  const html = renderToStaticMarkup(officialBox(fixture(), game, zone, zh));
+  const tables = html.match(/<table\b[\s\S]*?<\/table>/g) ?? [];
+  expect(tables).toHaveLength(2);
+  for (const [index, table] of tables.entries()) {
+    const side = index === 0 ? game.away : game.home;
+    const tail = table.match(/<tr aria-hidden="true"[^>]*>((?:(?!<tr)[\s\S])*)<\/tr><\/tbody>/)?.[1] ?? "";
+    expect([...tail.matchAll(/data-column="([^"]+)"/g)].map(match => match[1])).toEqual(
+      [`${side.tricode} · ${zh ? "球员" : "Player"}`, ...(zh ? ["时间", "得分", "篮板", "助攻"] : ["MIN", "PTS", "REB", "AST"])],
+    );
+    expect(tail).not.toMatch(/<a\b|tabindex|scope=|<td/);
+    expect(table.match(/scope="col"/g)).toHaveLength(5);
+    expect(numericCells(table)).toHaveLength(20);
+  }
+});

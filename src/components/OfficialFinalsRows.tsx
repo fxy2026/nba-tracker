@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, type ReactNode } from "react";
 import Link from "next/link";
 import type { NbaPublicBox, NbaPublicBoxSide } from "@/lib/nba-public-box";
 import { validateNbaPublicBoxMinutesDiscrepancy } from "@/lib/nba-public-box-minutes";
@@ -11,6 +11,8 @@ import { createZonedCalendarDate } from "@/lib/zoned-calendar-date";
 import { matchOfficialFinalForCard } from "@/lib/official-finals-card-match";
 import { trackOfficialCardReturn } from "./official-card-return";
 import { type RecheckIdentity, canRecheckOfficialCard, OfficialDisclosure, canReadOfficialDate, fetchOfficial, useOfficialCardLookup } from "./OfficialFinalsPanel";
+
+import columnsStyles from "./official-finals-rows.module.css";
 
 const et = createZonedCalendarDate("America/New_York");
 const dayUrl = (date: string) => "https://www.nba.com/games?date=" + date;
@@ -128,19 +130,24 @@ function PlayerTable({ side, away, zh, verified, returnTo }: {
 }) {
   const context = useOfficialCardLookup();
   const title = away ? (zh ? "客队" : "Away") : (zh ? "主队" : "Home");
-  return <table className="mt-3 w-full table-fixed text-right text-xs leading-5 tabular-nums">
+  const labels = zh ? ["球员", "时间", "得分", "篮板", "助攻"] : ["Player", "MIN", "PTS", "REB", "AST"];
+  const visualKey = () => <tr aria-hidden="true" className={columnsStyles.visualKey}>
+    {labels.map((label, index) => <th key={label} data-column={index === 0 ? `${side.tricode} · ${label}` : label} />)}
+  </tr>;
+  return <table className={`mt-3 w-full table-fixed text-right text-xs leading-5 tabular-nums ${columnsStyles.playerTable}`}>
     <caption className="py-2 text-left text-sm font-semibold">{title} · {side.tricode} · {side.score}</caption>
     <thead className="text-text-secondary"><tr>
-      <th className="text-left" scope="col">{zh ? "球员" : "Player"}</th>
-      <th className="w-12" scope="col">{zh ? "时间" : "MIN"}</th>
-      <th className="w-9" scope="col">{zh ? "得分" : "PTS"}</th>
-      <th className="w-9" scope="col">{zh ? "篮板" : "REB"}</th>
-      <th className="w-9" scope="col">{zh ? "助攻" : "AST"}</th>
+      {labels.map((label, index) => <th key={label} scope="col"
+        className={index === 0 ? "text-left" : index === 1 ? columnsStyles.minutes : columnsStyles.metric}>{label}</th>)}
     </tr></thead>
-    <tbody>{side.players.map(player => {
+    <tbody>{side.players.map((player, index) => {
       const name = `${player.firstName} ${player.familyName}`;
       const linked = verified.has(player.personId);
-      return <tr key={player.personId} className="border-t border-border/60">
+      const startsGroup = index % 6 === 0;
+      const endsGroup = (index + 1) % 6 === 0 || index === side.players.length - 1;
+      // A quiet, in-flow reference avoids covering rows or interactive targets.
+      return <Fragment key={player.personId}>{index > 0 && startsGroup && visualKey()}
+      <tr className={`border-t border-border/60 ${linked && startsGroup ? columnsStyles.beforeLink : ""} ${linked && endsGroup ? columnsStyles.afterLink : ""}`}>
         <th scope="row" className={`${linked ? "py-0" : "py-2"} pr-1 text-left font-medium [overflow-wrap:anywhere]`}>
           {linked
             ? <Link href={`/player/${player.personId}`} prefetch={false}
@@ -165,8 +172,8 @@ function PlayerTable({ side, away, zh, verified, returnTo }: {
         </th>
         <td>{minutes(player.secondsPlayed)}</td><td className="font-semibold">{player.statistics.points}</td>
         <td>{player.statistics.reboundsTotal}</td><td>{player.statistics.assists}</td>
-      </tr>;
-    })}</tbody>
+      </tr></Fragment>;
+    })}{visualKey()}</tbody>
   </table>;
 }
 
