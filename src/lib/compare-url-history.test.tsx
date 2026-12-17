@@ -155,7 +155,7 @@ function swap() {
 }
 function preset(label: string) {
   const button = nodes(tree).find(n => n.type === 'button' && n.props.children === label);
-  (button!.props.onClick as () => void)(); flush();
+  (button!.props.onClick as (event: { isTrusted: boolean; detail: number }) => void)({ isTrusted: false, detail: 1 }); flush();
 }
 function response(player: PlayerData | null) { return { ok: true, json: async () => ({ data: player }) }; }
 function contentText(node: ReactNode): string {

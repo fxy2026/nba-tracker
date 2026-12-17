@@ -563,6 +563,32 @@ function watchLinkReading(target: HTMLElement, moved: () => void, blurred?: () =
 
 type LinkReading = { button: HTMLButtonElement; moved: boolean; stop: () => void };
 
+function revealFocusedRing(target: HTMLElement) {
+  const doc = target.ownerDocument;
+  const view = doc.defaultView;
+  if (!view || doc.activeElement !== target || !target.matches(":focus-visible")) return;
+  const viewport = view.visualViewport;
+  let top = viewport?.offsetTop ?? 0;
+  let bottom = top + (viewport?.height ?? view.innerHeight);
+  const rect = target.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const center = rect.left + rect.width / 2;
+  const header = doc.querySelector('nav[aria-label="Main navigation"]')?.getBoundingClientRect();
+  const footer = doc.querySelector('nav[aria-label="Mobile navigation"]')?.getBoundingClientRect();
+  if (header && header.left <= center && header.right >= center && header.top <= top && header.bottom > top) {
+    top = header.bottom;
+  }
+  if (footer && footer.left <= center && footer.right >= center && footer.bottom >= bottom && footer.top < bottom) {
+    bottom = footer.top;
+  }
+  const style = view.getComputedStyle(target);
+  const ring = Math.max(0, (parseFloat(style.outlineWidth) || 0) + (parseFloat(style.outlineOffset) || 0));
+  if (rect.height + 2 * ring > bottom - top) return;
+  const delta = rect.top - ring < top ? Math.floor(rect.top - ring - top)
+    : rect.bottom + ring > bottom ? Math.ceil(rect.bottom + ring - bottom) : 0;
+  if (delta) view.scrollBy({ top: delta, behavior: "instant" });
+}
+
 // Native Tab can scroll just the border box into view. For the linked
 // retry flow, reveal the complete focus ring without moving a clear target.
 function revealLinkFocus(target: HTMLElement | null, cancelled?: () => boolean) {
@@ -574,27 +600,8 @@ function revealLinkFocus(target: HTMLElement | null, cancelled?: () => boolean) 
   const stop = cancelled ? undefined : watchLinkReading(target, cancelFrame, cancelFrame);
   view.requestAnimationFrame(() => {
     stop?.();
-    if (movedOrBlurred || cancelled?.() || doc.activeElement !== target || !target.matches(":focus-visible")) return;
-    const viewport = view.visualViewport;
-    let top = viewport?.offsetTop ?? 0;
-    let bottom = top + (viewport?.height ?? view.innerHeight);
-    const rect = target.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const center = rect.left + rect.width / 2;
-    const header = doc.querySelector('nav[aria-label="Main navigation"]')?.getBoundingClientRect();
-    const footer = doc.querySelector('nav[aria-label="Mobile navigation"]')?.getBoundingClientRect();
-    if (header && header.left <= center && header.right >= center && header.top <= top && header.bottom > top) {
-      top = header.bottom;
-    }
-    if (footer && footer.left <= center && footer.right >= center && footer.bottom >= bottom && footer.top < bottom) {
-      bottom = footer.top;
-    }
-    const style = view.getComputedStyle(target);
-    const ring = Math.max(0, (parseFloat(style.outlineWidth) || 0) + (parseFloat(style.outlineOffset) || 0));
-    if (rect.height + 2 * ring > bottom - top) return;
-    const delta = rect.top - ring < top ? Math.floor(rect.top - ring - top)
-      : rect.bottom + ring > bottom ? Math.ceil(rect.bottom + ring - bottom) : 0;
-    if (delta) view.scrollBy({ top: delta, behavior: "instant" });
+    if (movedOrBlurred || cancelled?.()) return;
+    revealFocusedRing(target);
   });
 }
 
@@ -986,10 +993,10 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
         {isZh ? "搜索草稿" : "Search draft"}
       </button>}
       {earlyReady && <span id={`${listId}-early-status`} role="status" className="sr-only">{earlyNotice}</span>}
-      {/* Reserve the same row as soon as the native field contains an early
-          draft, so confirming it cannot move a neighboring action under a tap. */}
+      {/* Keep the desktop popup's height reserved as soon as a draft starts,
+          before results can cover the presets or move their click targets. */}
       {(hasDraft || keepEarlySpace) && <div
-        className={`col-span-full mt-2 text-sm text-text-secondary${acceptEarlyDraft && !earlyDraft && !hasDraft
+        className={`col-span-full mt-2 text-sm text-text-secondary md:min-h-48${acceptEarlyDraft && !earlyDraft && !hasDraft
           ? " hidden peer-[:not(:placeholder-shown)]:block" : ""}`}
         data-compare-draft-feedback>
         <div className="grid grid-cols-1">
@@ -1100,6 +1107,13 @@ export default function ComparePage() {
   const [radarMode, setRadarMode] = useState<"RS" | "PO">("RS");
   // Reapplying a preset is a fresh search intent, even if its text is unchanged.
   const [presetRevision, setPresetRevision] = useState(0);
+  const activatedPresetRef = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    const button = activatedPresetRef.current;
+    activatedPresetRef.current = null;
+    // The feedback space is committed now, before a reply or later Tab.
+    if (button) revealFocusedRing(button);
+  }, [presetRevision]);
 
   const searchParams = useSearchParams();
   const incomingQuery = searchParams.toString();
@@ -1514,7 +1528,9 @@ export default function ComparePage() {
           ].map((preset) => (
             <button
               key={preset.label}
-              onClick={() => {
+              onClick={(event) => {
+                activatedPresetRef.current = event.isTrusted && event.detail === 0
+                  ? event.currentTarget : null;
                 setPresetRevision(revision => revision + 1);
                 setEarlyDrafts([null, null]);
                 if (query1 !== preset.q1) setResults1([]);
