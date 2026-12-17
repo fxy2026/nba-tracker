@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef, useCallback, useId } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useId } from "react";
 import { useSearchParams } from "next/navigation";
 import Image from "next/image";
 import { GitCompareArrows, ArrowLeftRight, Users, Award, TrendingUp, Crown, Activity, Share2, ThumbsUp } from "lucide-react";
@@ -598,13 +598,41 @@ function revealLinkFocus(target: HTMLElement | null, cancelled?: () => boolean) 
   });
 }
 
-function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, onQuery, onPick, onClear, searchPhase = "idle", onRetry, linkPhase = "idle", linkSlot, onLinkRetry }: {
+// Restoration, event replay and IME commit signals are not fresh name edits.
+const EARLY_PAIR_EDITS = new Set([
+  "insertText", "insertFromPaste", "insertFromDrop", "deleteContentBackward",
+  "deleteContentForward", "deleteByCut", "deleteWordBackward", "deleteWordForward",
+  "deleteSoftLineBackward", "deleteSoftLineForward", "historyUndo", "historyRedo",
+]);
+
+function compareEnterKey(event: { key: string; code: string }) {
+  return event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter";
+}
+
+function compareImeSelectionKey(event: { key: string; code: string }) {
+  if (event.code && event.code !== "Unidentified" && event.code !== "Process") return event.code;
+  return event.key.length === 1 ? event.key : null;
+}
+
+function compareImeCandidateKey(event: Pick<KeyboardEvent, "key" | "code" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey">) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
+  const { key, code } = event;
+  if (code === "Space") return key === " " || key === "Spacebar" || key === "Process";
+  const digit = /^(?:Digit|Numpad)([0-9])$/.exec(code)?.[1];
+  return digit !== undefined && (key === digit || key === "Process");
+}
+
+function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, onQuery, onPick, onClear, earlyDraft = null, onEarlyDraft, acceptEarlyDraft, earlyLinkLocked, searchPhase = "idle", onRetry, linkPhase = "idle", linkSlot, onLinkRetry }: {
   player: PlayerData | null;
   query: string;
   results: PlayerData[];
   placeholder: string;
   isZh: boolean;
   compact?: boolean;
+  earlyDraft?: string | null;
+  onEarlyDraft?: (value: string) => void;
+  acceptEarlyDraft?: boolean;
+  earlyLinkLocked?: boolean;
   searchPhase?: PickerSearchPhase;
   onRetry?: () => void;
   linkPhase?: LinkPhase;
@@ -618,17 +646,26 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
   const rootRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const attachment = useRef({
+    since: null as number | null, rendered: null as string | null, observed: "",
+    composing: false, composeRelease: false, enterDown: false,
+    selectionKeys: new Map<string, boolean>(), selectionReleased: false, selectionUnknown: false,
+  });
   const linkReadingRef = useRef<LinkReading | null>(null);
   const [dismissedQuery, setDismissedQuery] = useState<string | null>(null);
   const [highlight, setHighlight] = useState<{ query: string; results: PlayerData[]; index: number } | null>(null);
   // Dismiss the draft, rather than its current result array: a response that
   // arrives after Escape/outside click must not reopen the same suggestions.
   // A new preset query still opens automatically, as it did before.
-  const isOpen = !player && query.length >= 2 && results.length > 0 && dismissedQuery !== query;
+  const fieldText = player ? `${player.firstName} ${player.lastName}` : earlyDraft ?? query;
+  const earlyReady = earlyDraft !== null && earlyDraft.length >= 2;
+  const earlyNotice = isZh ? "还没搜索。按回车或点搜索草稿。" : "Not searched yet. Press Enter or choose Search draft.";
+  const isOpen = earlyDraft === null && !player && query.length >= 2 && results.length > 0 && dismissedQuery !== query;
   const hasDraft = !player && query.length >= 2;
-  const displayPhase = hasDraft && !results.length && dismissedQuery !== query ? searchPhase : "idle";
+  const keepEarlySpace = acceptEarlyDraft || !!earlyDraft;
+  const displayPhase = earlyDraft === null && hasDraft && !results.length && dismissedQuery !== query ? searchPhase : "idle";
   const retryVisible = displayPhase === "error" && !!onRetry;
-  const linked = !player && !query && linkPhase !== "idle";
+  const linked = !player && !query && earlyDraft === null && (earlyLinkLocked || linkPhase !== "idle");
   const linkFailed = linkPhase === "error";
   const linkSlow = linkPhase === "slow";
   const linkRetryVisible = linked && (linkFailed || linkSlow) && !!onLinkRetry;
@@ -686,6 +723,55 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
     error: isZh ? "暂时无法搜索，姓名已保留。" : "Could not search. Your input was kept.",
   };
   const notice = displayPhase === "loading" || displayPhase === "empty" || displayPhase === "error" ? messages[displayPhase] : "";
+
+  useLayoutEffect(() => {
+    const field = inputRef.current;
+    if (!onEarlyDraft || !field) return;
+    const state = attachment.current;
+    if (state.since === null) {
+      state.since = new Event("input").timeStamp;
+      state.rendered = fieldText;
+      if (acceptEarlyDraft && field.value !== fieldText) {
+        state.observed = field.value;
+        onEarlyDraft(field.value);
+        return;
+      }
+    } else if (state.rendered === fieldText) {
+      return;
+    }
+    // Sync only model changes, not the native value/selection we just adopted.
+    state.rendered = fieldText;
+    state.observed = fieldText;
+    if (field.value !== fieldText) field.value = fieldText;
+    if (earlyDraft === null) {
+      state.composing = false;
+      state.composeRelease = false;
+      state.enterDown = false;
+      state.selectionKeys.clear();
+      state.selectionReleased = false;
+      state.selectionUnknown = false;
+    }
+  }, [acceptEarlyDraft, earlyDraft, fieldText, onEarlyDraft]);
+
+  function currentEdit(event: Event) {
+    const since = attachment.current.since;
+    return event.isTrusted && since !== null && event.timeStamp >= since;
+  }
+  function confirmEarly(event: Event) {
+    const field = inputRef.current;
+    const state = attachment.current;
+    if (!onEarlyDraft || !currentEdit(event) || state.composing ||
+        earlyDraft === null || !earlyReady || !field) return;
+    if (field.value !== earlyDraft) {
+      // A late native replacement is another draft, not the one announced.
+      state.observed = field.value;
+      onEarlyDraft(field.value);
+      return;
+    }
+    state.composeRelease = false;
+    field.focus({ preventScroll: true });
+    onQuery(earlyDraft);
+  }
   function retrySearch() {
     if (!retryVisible) return;
     inputRef.current?.focus();
@@ -698,6 +784,8 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
     setHighlight(null);
   }, [query]);
   const pickPlayer = (selected: PlayerData) => {
+    const native = inputRef.current?.value;
+    if (onEarlyDraft && typeof native === "string" && native !== fieldText) return;
     dismiss();
     onPick(selected);
   };
@@ -717,7 +805,10 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
   }, [activeIndex]);
 
   return (
-    <div ref={rootRef} className="relative grid grid-cols-1" onBlur={(event) => {
+    <div ref={rootRef}
+      className={acceptEarlyDraft || earlyDraft
+        ? "relative grid grid-cols-[minmax(0,1fr)_auto]" : "relative grid grid-cols-1"}
+      onBlur={(event) => {
       if (!event.currentTarget.contains(event.relatedTarget)) dismiss();
     }}>
       <input
@@ -726,21 +817,132 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
         role="combobox"
         aria-label={placeholder}
         aria-autocomplete="list"
-        aria-describedby={notice ? `${listId}-status` : linkNotice ? `${listId}-link-status` : undefined}
+        aria-describedby={earlyReady ? `${listId}-early-status` : notice ? `${listId}-status` : linkNotice ? `${listId}-link-status` : undefined}
         aria-expanded={isOpen}
         aria-controls={isOpen ? listId : undefined}
         aria-activedescendant={activeIndex >= 0 ? optionId(activeIndex) : undefined}
         autoComplete="off"
-        value={player ? `${player.firstName} ${player.lastName}` : query}
+        {...onEarlyDraft ? { defaultValue: fieldText } : { value: fieldText }}
+        readOnly={earlyLinkLocked}
+        onCompositionStart={event => {
+          if (!onEarlyDraft || !currentEdit(event.nativeEvent)) return;
+          const state = attachment.current;
+          state.composing = true;
+          state.selectionReleased = false;
+        }}
+        onCompositionEnd={event => {
+          if (!onEarlyDraft || !currentEdit(event.nativeEvent)) return;
+          const state = attachment.current;
+          state.composing = false;
+          state.composeRelease = state.enterDown || !!state.selectionKeys.size || state.selectionUnknown || !state.selectionReleased;
+        }}
+        onKeyUp={event => {
+          if (!onEarlyDraft || !currentEdit(event.nativeEvent)) return;
+          const state = attachment.current;
+          const stillComposing = event.nativeEvent.isComposing || event.keyCode === 229 || event.key === "Process";
+          if (compareEnterKey(event)) {
+            if (!state.enterDown) return;
+            state.enterDown = false;
+            if (stillComposing || state.selectionKeys.size) return;
+            // A new non-composing Enter cycle can release an uncertain end
+            // even if Chromium did not dispatch a trusted compositionend.
+            state.composing = false;
+            state.composeRelease = false;
+            state.selectionUnknown = false;
+          } else {
+            const selection = compareImeSelectionKey(event);
+            if (!selection) return;
+            const candidate = state.selectionKeys.get(selection);
+            state.selectionKeys.delete(selection);
+            if (!candidate || !compareImeCandidateKey(event)) return;
+            state.selectionReleased = true;
+            // Some input methods release the selection key before sending
+            // compositionend. Remember the release, not permission to send.
+            if (stillComposing) {
+              state.composing = true;
+              return;
+            }
+            if (!state.composing && !state.enterDown && !state.selectionKeys.size && !state.selectionUnknown) state.composeRelease = false;
+          }
+        }}
+        onBlur={event => {
+          if (!onEarlyDraft || !currentEdit(event.nativeEvent)) return;
+          const state = attachment.current;
+          // Leaving this input ends its editing scope. A held key still
+          // cannot activate after re-entry because native repeats are rejected.
+          state.composing = false;
+          state.composeRelease = false;
+          state.enterDown = false;
+          state.selectionKeys.clear();
+          state.selectionReleased = false;
+          state.selectionUnknown = false;
+        }}
         onFocus={() => setDismissedQuery(null)}
         onClick={() => setDismissedQuery(null)}
-        onChange={(e) => {
+        onChange={(event) => {
+          const field = event.target;
+          const state = attachment.current;
+          if (onEarlyDraft && (earlyLinkLocked || !currentEdit(event.nativeEvent))) {
+            if (state.since !== null && field.value !== state.observed) field.value = state.observed;
+            return;
+          }
           setDismissedQuery(null);
           setHighlight(null);
-          onQuery(e.target.value);
+          if (onEarlyDraft) {
+            state.observed = field.value;
+            if (acceptEarlyDraft) {
+              onEarlyDraft(field.value);
+              return;
+            }
+            const native = event.nativeEvent as InputEvent;
+            const direct = field.ownerDocument.activeElement === field && EARLY_PAIR_EDITS.has(native.inputType);
+            const nativeComposition = native.isComposing || native.inputType === "insertCompositionText" ||
+              native.inputType === "insertFromComposition" || native.inputType === "deleteCompositionText";
+            if (earlyDraft !== null && (state.composing || state.composeRelease || nativeComposition || !direct)) {
+              onEarlyDraft(field.value);
+              return;
+            }
+            if (nativeComposition && field.ownerDocument.activeElement === field) {
+              onQuery(field.value);
+              return;
+            }
+            if (!direct && !player && !linked) {
+              onEarlyDraft(field.value);
+              return;
+            }
+            if (!direct) {
+              field.value = state.observed = fieldText;
+              return;
+            }
+          }
+          onQuery(field.value);
         }}
         onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+          const ime = event.nativeEvent.isComposing || event.keyCode === 229 || event.key === "Process";
+          if (earlyDraft !== null && onEarlyDraft && currentEdit(event.nativeEvent)) {
+            const state = attachment.current;
+            if (compareEnterKey(event)) {
+              const alreadyDown = state.enterDown;
+              state.enterDown = true;
+              if (ime || state.composing) state.composeRelease = true;
+              if (ime || state.composing || state.composeRelease || alreadyDown || event.repeat || !earlyReady) return;
+              event.preventDefault();
+              confirmEarly(event.nativeEvent);
+              return;
+            }
+            if (ime || state.composing) {
+              state.composeRelease = true;
+              state.selectionReleased = false;
+              const selection = compareImeSelectionKey(event);
+              if (selection) {
+                if (!state.selectionKeys.has(selection)) state.selectionKeys.set(selection, compareImeCandidateKey(event));
+              } else state.selectionUnknown = true;
+            } else if (!state.enterDown && !state.selectionKeys.size && !state.selectionUnknown &&
+                       (event.key.length === 1 || event.key === "Backspace" || event.key === "Delete")) {
+              state.composeRelease = false;
+            }
+          }
+          if (ime) return;
           if (event.key === "Escape") {
             if (isOpen || notice) { event.preventDefault(); event.stopPropagation(); }
             dismiss();
@@ -766,12 +968,30 @@ function PlayerSearchBox({ player, query, results, placeholder, isZh, compact, o
         }}
         placeholder={linkNotice ? undefined : placeholder}
         className={compact
-          ? `w-full min-h-11 glass-tile px-4 py-2.5 text-sm text-text-primary placeholder:text-text-secondary/70 focus:outline-none focus:border-accent ${player && onClear ? "pr-24" : ""}`
-          : "w-full min-h-11 glass-tile px-4 py-3 text-text-primary placeholder:text-text-secondary focus:outline-none focus:border-accent"}
+          ? `peer w-full min-h-11 glass-tile px-4 py-2.5 text-sm text-text-primary placeholder:text-text-secondary/70 focus:outline-none focus:border-accent ${player && onClear ? "pr-24" : ""}`
+          : "peer w-full min-h-11 glass-tile px-4 py-3 text-text-primary placeholder:text-text-secondary focus:outline-none focus:border-accent"}
       />
-      {/* A pointer may leave this picker before the browser dispatches its
-          click. Keep space stable throughout the draft, even when dismissed. */}
-      {hasDraft && <div className="mt-2 text-sm text-text-secondary" data-compare-draft-feedback>
+      {/* Reserve this spot in the native input grid before hydration, not in
+          the subsequent suggestions area where a fast second tap could pick. */}
+      {!earlyReady && (acceptEarlyDraft || earlyDraft) && <span aria-hidden="true"
+        className={`col-start-2 row-start-1 ml-1 w-[5.5rem] ${acceptEarlyDraft ? "hidden peer-[:not(:placeholder-shown)]:block" : ""}`} />}
+      {earlyReady && <button type="button"
+        aria-label={isZh ? `搜索草稿（第 ${linkSlot} 栏）` : `Search draft for player ${linkSlot}`}
+        onClick={event => confirmEarly(event.nativeEvent)}
+        onKeyDown={event => {
+          if ((event.key === "Enter" || event.key === " ") &&
+              (event.repeat || event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
+        }}
+        className="col-start-2 row-start-1 ml-1 min-h-11 w-[5.5rem] rounded-lg px-1 text-sm leading-tight font-semibold text-accent underline underline-offset-4">
+        {isZh ? "搜索草稿" : "Search draft"}
+      </button>}
+      {earlyReady && <span id={`${listId}-early-status`} role="status" className="sr-only">{earlyNotice}</span>}
+      {/* Reserve the same row as soon as the native field contains an early
+          draft, so confirming it cannot move a neighboring action under a tap. */}
+      {(hasDraft || keepEarlySpace) && <div
+        className={`col-span-full mt-2 text-sm text-text-secondary${acceptEarlyDraft && !earlyDraft && !hasDraft
+          ? " hidden peer-[:not(:placeholder-shown)]:block" : ""}`}
+        data-compare-draft-feedback>
         <div className="grid grid-cols-1">
           {Object.values(messages).map(message =>
             <span key={message} aria-hidden="true" className="invisible col-start-1 row-start-1">{message}</span>)}
@@ -883,6 +1103,8 @@ export default function ComparePage() {
 
   const searchParams = useSearchParams();
   const incomingQuery = searchParams.toString();
+  const incomingIds = comparisonIds(incomingQuery);
+  const attachedQueryRef = useRef<string | null>(null);
   const selectedRef = useRef<PlayerSlots>([player1, player2, player3]);
   const requestedIdsRef = useRef<PlayerIds>([null, null, null]);
   const [linkSlots, setLinkSlots] = useState<{ ids: PlayerIds; failed: ReadonlyMap<string, PlayerLookup> }>(
@@ -899,6 +1121,8 @@ export default function ComparePage() {
   // players resets the badge. localStorage only; no backend tally.
   const [pick, setPick] = useState<"p1" | "p2" | null>(null);
   const [pickSaved, setPickSaved] = useState(false);
+  const [earlyDrafts, setEarlyDrafts] = useState<[string | null, string | null]>([null, null]);
+  const [attachmentReady, setAttachmentReady] = useState(false);
 
   const applyPlayers = useCallback((players: PlayerSlots) => {
     selectedRef.current = players;
@@ -996,10 +1220,14 @@ export default function ComparePage() {
   useEffect(() => {
     // Ignore an obsolete Next acknowledgement after rapid local replacements.
     if (incomingQuery !== new URLSearchParams(window.location.search).toString()) return;
+    const prior = attachedQueryRef.current;
+    attachedQueryRef.current = incomingQuery;
     if (writtenQueryRef.current === incomingQuery) {
       writtenQueryRef.current = null;
       return;
     }
+    if (prior !== null && prior !== incomingQuery) setEarlyDrafts([null, null]);
+    setAttachmentReady(true);
     writtenQueryRef.current = null;
     attemptedIdsRef.current.clear();
     const ids = comparisonIds(incomingQuery);
@@ -1064,6 +1292,15 @@ export default function ComparePage() {
     } else if (!failed || attemptedIdsRef.current.get(id) !== failed) return;
     attemptedIdsRef.current.delete(id);
     resolvePlayers(ids, selectedRef.current);
+  }
+
+  function holdEarlyDraft(slot: 0 | 1, value: string | null) {
+    setEarlyDrafts(previous => {
+      if (previous[slot] === value) return previous;
+      const next: typeof previous = [...previous];
+      next[slot] = value;
+      return next;
+    });
   }
 
   // Restore the user's previous pick for this exact pair, if any. Setting
@@ -1167,12 +1404,16 @@ export default function ComparePage() {
             results={results1}
             searchPhase={search1.phase}
             onRetry={search1.retry}
+            earlyDraft={earlyDrafts[0]}
+            acceptEarlyDraft={!attachmentReady && !incomingIds[0]}
+            earlyLinkLocked={!attachmentReady && !!incomingIds[0]}
+            onEarlyDraft={value => { holdEarlyDraft(0, value); setQuery1(""); setResults1([]); }}
             linkSlot={1}
             linkPhase={linkPhase(0, player1)}
             onLinkRetry={() => retryLinkedSlot(0)}
             placeholder={t.comparePage.searchPlayer1}
             isZh={isZh}
-            onQuery={(q) => { setQuery1(q); setResults1([]); selectPlayer(0, null); }}
+            onQuery={(q) => { holdEarlyDraft(0, null); setQuery1(q); setResults1([]); selectPlayer(0, null); }}
             onPick={(p) => { selectPlayer(0, p); setResults1([]); setQuery1(""); }}
           />
         </div>
@@ -1182,6 +1423,7 @@ export default function ComparePage() {
           <button
             onClick={() => {
               const tempQ = query1;
+              setEarlyDrafts(([first, second]) => [second, first]);
               const [first, second, third] = selectedRef.current;
               const [firstId, secondId, thirdId] = requestedIdsRef.current;
               commitPlayers([second, first, third], [secondId, firstId, thirdId]);
@@ -1206,12 +1448,16 @@ export default function ComparePage() {
             results={results2}
             searchPhase={search2.phase}
             onRetry={search2.retry}
+            earlyDraft={earlyDrafts[1]}
+            acceptEarlyDraft={!attachmentReady && !incomingIds[1]}
+            earlyLinkLocked={!attachmentReady && !!incomingIds[1]}
+            onEarlyDraft={value => { holdEarlyDraft(1, value); setQuery2(""); setResults2([]); }}
             linkSlot={2}
             linkPhase={linkPhase(1, player2)}
             onLinkRetry={() => retryLinkedSlot(1)}
             placeholder={t.comparePage.searchPlayer2}
             isZh={isZh}
-            onQuery={(q) => { setQuery2(q); setResults2([]); selectPlayer(1, null); }}
+            onQuery={(q) => { holdEarlyDraft(1, null); setQuery2(q); setResults2([]); selectPlayer(1, null); }}
             onPick={(p) => { selectPlayer(1, p); setResults2([]); setQuery2(""); }}
           />
         </div>
@@ -1270,6 +1516,7 @@ export default function ComparePage() {
               key={preset.label}
               onClick={() => {
                 setPresetRevision(revision => revision + 1);
+                setEarlyDrafts([null, null]);
                 if (query1 !== preset.q1) setResults1([]);
                 if (query2 !== preset.q2) setResults2([]);
                 setQuery1(preset.q1); setQuery2(preset.q2);
