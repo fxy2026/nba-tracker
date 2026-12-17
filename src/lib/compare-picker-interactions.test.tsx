@@ -679,3 +679,53 @@ it("does not let a matched early selection release stand in for a trustworthy co
   key("Enter", { code: "Enter", nativeEvent: freshNative() });
   expect(onQuery).not.toHaveBeenCalled();
 });
+
+it("reserves desktop overlay height in the draft feedback before the list arrives", () => {
+  const feedback = () => nodes(tree).find(n => Object.hasOwn(n.props, "data-compare-draft-feedback"));
+  update({ results: [], searchPhase: "loading" });
+  expect(feedback()?.props.className).toContain("md:min-h-48");
+  const before = feedback()?.props.className;
+  update({ searchPhase: "ready", results: [curry, seth, season] });
+  expect(feedback()?.props.className).toBe(before);
+  expect(nodes(tree).find(n => n.props.role === "listbox")?.props.className).toContain("md:max-h-48");
+  update({ results: [], searchPhase: "error", onRetry: vi.fn() });
+  expect(feedback()?.props.className).toBe(before);
+  update({ query: "", results: [] });
+  expect(feedback()).toBeUndefined();
+});
+
+it.each([
+  { detail: 0, trusted: true, focused: true, bottom: 510, delta: 56 },
+  { detail: 0, trusted: true, focused: true, bottom: 440, delta: 0 },
+  { detail: 1, trusted: true, focused: true, bottom: 510, delta: 0 },
+  { detail: 0, trusted: false, focused: true, bottom: 510, delta: 0 },
+  { detail: 0, trusted: true, focused: false, bottom: 510, delta: 0 },
+])("only reveals the newly clipped keyboard-activated preset ($detail, $trusted, $focused, $bottom)", ({ detail, trusted, focused, bottom, delta }) => {
+  const scrollBy = vi.fn();
+  const view = {
+    innerHeight: 460, scrollBy,
+    getComputedStyle: () => ({ outlineWidth: "3px", outlineOffset: "3px" }),
+  };
+  const doc = { defaultView: view, activeElement: null as unknown, querySelector: () => null };
+  // It starts fully visible, then the synchronous preset feedback commit shifts it.
+  let edge = 400;
+  const target = {
+    ownerDocument: doc, matches: () => true,
+    getBoundingClientRect: () => ({ left: 72, width: 120, top: edge - 30, bottom: edge, height: 30 }),
+  };
+  doc.activeElement = target;
+  reset();
+  vi.stubGlobal("window", { location: { search: "" } });
+  renderPicker = () => {
+    const page = CompareClient();
+    edge = nodes(page).some(n => n.props.query === "Gilgeous") ? bottom : 400;
+    return page;
+  };
+  flush();
+  const preset = nodes(tree).find(n => n.type === "button" && n.props.children === "Luka vs SGA")!;
+  expect(preset).toBeDefined();
+  if (!focused) doc.activeElement = field;
+  call(preset, "onClick", { currentTarget: target, detail, isTrusted: trusted });
+  expect(scrollBy.mock.calls).toEqual(delta ? [[{ top: delta, behavior: "instant" }]] : []);
+  expect(doc.activeElement).toBe(focused ? target : field);
+});
