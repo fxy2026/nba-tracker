@@ -58,6 +58,14 @@ vi.mock('react', async original => ({
       runtime.effects.push({ index, effect: { run, deps }, old });
     }
   },
+  useLayoutEffect: (run: Effect['run'], deps?: readonly unknown[]) => {
+    const index = runtime.cursor++;
+    const slot = runtime.hooks[index];
+    const old = slot?.kind === 'effect' ? slot.value : undefined;
+    if (!old || !deps || deps.length !== old.deps?.length || deps.some((d, i) => !Object.is(d, old.deps?.[i]))) {
+      runtime.effects.push({ index, effect: { run, deps }, old });
+    }
+  },
 }));
 vi.mock('next/navigation', () => ({ useSearchParams: () => new URLSearchParams() }));
 vi.mock('@/components/LocaleProvider', () => ({ useLocale: () => ({ locale: 'en', t: en }) }));
@@ -67,7 +75,9 @@ import CompareClient, { type PlayerData } from '@/app/compare/CompareClient';
 type BoxProps = {
   player: PlayerData | null; query: string; results: PlayerData[]; placeholder: string;
   isZh: boolean; compact?: boolean; searchPhase?: string; onRetry?: () => void;
-  linkPhase?: string; linkSlot?: number; onLinkRetry?: () => void; onPick: (p: PlayerData) => void;
+  linkPhase?: string; linkSlot?: number; onLinkRetry?: () => void;
+  earlyDraft?: string | null; onEarlyDraft?: (value: string) => void; acceptEarlyDraft?: boolean;
+  onPick: (p: PlayerData) => void;
   onQuery: (q: string) => void; onClear?: () => void;
 };
 type Element = ReactElement<Record<string, unknown>>;
@@ -90,6 +100,8 @@ let props: BoxProps;
 let renderPicker: (props: BoxProps) => ReactNode;
 let tree: ReactNode;
 let listeners: Map<string, Set<(event: unknown) => void>>;
+const inputDocument: { activeElement: unknown } = { activeElement: null };
+const field = { value: "", focus, ownerDocument: inputDocument };
 
 function reset() { runtime.hooks = []; runtime.cursor = 0; runtime.effects = []; runtime.dirty = true; }
 function flush() {
@@ -99,7 +111,8 @@ function flush() {
     tree = renderPicker(props);
     for (const node of nodes(tree)) {
       const ref = node.props.ref as { current: unknown } | ((value: unknown) => void) | undefined;
-      const value = { contains, focus, scrollIntoView: scroll, querySelector: () => ({ scrollIntoView: scroll }) };
+      const value = node.type === 'input' ? field
+        : { contains, focus, scrollIntoView: scroll, querySelector: () => ({ scrollIntoView: scroll }) };
       if (typeof ref === 'function') ref(value);
       else if (ref) ref.current = value;
     }
@@ -133,6 +146,7 @@ function unmount() {
 
 beforeEach(() => {
   reset(); listeners = new Map(); scroll.mockClear(); focus.mockClear();
+  field.value = "Curry"; inputDocument.activeElement = field;
   vi.stubGlobal('Node', Target);
   vi.stubGlobal('document', {
     addEventListener: (type: string, callback: (event: unknown) => void) => { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type)!.add(callback); },
@@ -464,4 +478,204 @@ it("keeps stacked suggestions in the draft space without reducing the side-by-si
   expect(classes).toContain("md:max-h-48");
   expect(list.props.style).toMatchObject({ gridRow: "1 / 2", overflowY: "auto" });
   expect(options()).toHaveLength(3);
+});
+
+function mountNativeComparison(value: string) {
+  reset();
+  field.value = value;
+  const onQuery = vi.fn((query: string) => { props = { ...props, query, earlyDraft: null }; runtime.dirty = true; });
+  const onEarlyDraft = vi.fn((earlyDraft: string) => { props = { ...props, earlyDraft }; runtime.dirty = true; });
+  props = { ...props, query: "", results: [], onQuery, onEarlyDraft, acceptEarlyDraft: true, linkSlot: 1 };
+  flush();
+  update({ acceptEarlyDraft: false });
+  return { onQuery, onEarlyDraft };
+}
+function freshNative(extra: Record<string, unknown> = {}) {
+  return { timeStamp: new Event("input").timeStamp + 1, isTrusted: true, ...extra };
+}
+
+it("does not make live early comparison fields controlled during attachment", () => {
+  const { onQuery, onEarlyDraft } = mountNativeComparison("2015 LeBron");
+  expect(input().props).not.toHaveProperty("value");
+  expect(input().props.defaultValue).toBe("2015 LeBron");
+  expect(onEarlyDraft).toHaveBeenCalledExactlyOnceWith("2015 LeBron");
+  expect(onQuery).not.toHaveBeenCalled();
+  expect(key("Tab", { nativeEvent: freshNative() }).preventDefault).not.toHaveBeenCalled();
+  expect(onQuery).not.toHaveBeenCalled();
+  key("Enter", { nativeEvent: freshNative(), repeat: true });
+  call(input(), "onCompositionStart", { nativeEvent: freshNative() });
+  call(input(), "onCompositionEnd", { nativeEvent: freshNative({ isTrusted: false }) });
+  key("Enter", { nativeEvent: freshNative({ isComposing: true }), code: "Enter" });
+  key("Enter", { nativeEvent: freshNative(), code: "Enter" });
+  expect(onQuery).not.toHaveBeenCalled();
+  call(input(), "onKeyUp", { key: "Enter", nativeEvent: freshNative({ isComposing: true }) });
+  key("Enter", { nativeEvent: freshNative() });
+  expect(onQuery).not.toHaveBeenCalled();
+  call(input(), "onKeyUp", { key: "Enter", nativeEvent: freshNative() });
+  key("Enter", { nativeEvent: freshNative() });
+  expect(onQuery).toHaveBeenCalledExactlyOnceWith("2015 LeBron");
+});
+
+it("holds an uncertain native replacement and only a genuine editing event releases it", () => {
+  const { onQuery } = mountNativeComparison("2017 Harden");
+  field.value = "Unexpected";
+  call(input(), "onChange", { target: field, nativeEvent: freshNative({ isTrusted: false, inputType: "insertText" }) });
+  expect(field.value).toBe("2017 Harden");
+  field.value = "Harden";
+  call(input(), "onChange", { target: field, nativeEvent: freshNative({ inputType: "insertReplacementText" }) });
+  expect(onQuery).not.toHaveBeenCalled();
+  expect(input().props.defaultValue).toBe("Harden");
+  field.value = "Harden Jr";
+  call(input(), "onChange", { target: field, nativeEvent: freshNative({ inputType: "insertText" }) });
+  expect(onQuery).toHaveBeenCalledExactlyOnceWith("Harden Jr");
+});
+
+it("keeps a single early character without a confirmation action or a search", () => {
+  const { onQuery } = mountNativeComparison("詹");
+  expect(input().props.defaultValue).toBe("詹");
+  expect(nodes(tree).some(n => n.props["aria-label"] === "Search draft for player 1")).toBe(false);
+  key("Enter", { nativeEvent: freshNative() });
+  expect(onQuery).not.toHaveBeenCalled();
+});
+
+it.each([
+  { locale: "zh", slot: 1, phrase: "搜索草稿", label: "搜索草稿（第 1 栏）" },
+  { locale: "zh", slot: 2, phrase: "搜索草稿", label: "搜索草稿（第 2 栏）" },
+  { locale: "en", slot: 1, phrase: "Search draft", label: "Search draft for player 1" },
+  { locale: "en", slot: 2, phrase: "Search draft", label: "Search draft for player 2" },
+])("uses the visible confirmation label for $locale slot $slot", ({ locale, slot, phrase, label }) => {
+  const word = slot === 1 ? "2015 LeBron" : "2017 Harden";
+  const { onQuery } = mountNativeComparison(word);
+  update({ isZh: locale === "zh", linkSlot: slot });
+  const button = nodes(tree).find(n => n.type === "button" && n.props.children === phrase)!;
+  expect(button).toBeDefined();
+  expect(button.props["aria-label"]).toContain(phrase);
+  expect(button.props["aria-label"]).toBe(label);
+  expect(onQuery).not.toHaveBeenCalled();
+  call(button, "onClick", { nativeEvent: freshNative() });
+  expect(onQuery).toHaveBeenCalledExactlyOnceWith(word);
+});
+
+it.each([{ key: " ", code: "Space" }, { key: "2", code: "Digit2" }])(
+  "accepts the first independent Enter after a trusted $code IME selection and release",
+  ({ key: selected, code }) => {
+    const { onQuery } = mountNativeComparison("2015 LeBron");
+    call(input(), "onCompositionStart", { nativeEvent: freshNative() });
+    key("Process", { code: "KeyH", nativeEvent: freshNative({ isComposing: true }) });
+    call(input(), "onKeyUp", { key: "Process", code: "KeyH", nativeEvent: freshNative({ isComposing: true }) });
+    key(selected, { code, nativeEvent: freshNative({ isComposing: true }) });
+    call(input(), "onCompositionEnd", { nativeEvent: freshNative() });
+    call(input(), "onKeyUp", { key: selected, code, nativeEvent: freshNative() });
+    expect(onQuery).not.toHaveBeenCalled();
+    expect(key("Enter", { code: "Enter", nativeEvent: freshNative() }).preventDefault).toHaveBeenCalledOnce();
+    expect(onQuery).toHaveBeenCalledExactlyOnceWith("2015 LeBron");
+  },
+);
+
+it("protects the composing Enter and repeats until its own trustworthy non-composing release", () => {
+  const { onQuery } = mountNativeComparison("2015 LeBron");
+  call(input(), "onCompositionStart", { nativeEvent: freshNative() });
+  key("Enter", { code: "Enter", keyCode: 229, nativeEvent: freshNative({ isComposing: true }) });
+  call(input(), "onCompositionEnd", { nativeEvent: freshNative() });
+  call(input(), "onKeyUp", { key: "Shift", code: "ShiftLeft", nativeEvent: freshNative() });
+  call(input(), "onKeyUp", { key: "Enter", code: "Enter", nativeEvent: freshNative({ isTrusted: false }) });
+  key("Enter", { code: "Enter", repeat: true, nativeEvent: freshNative() });
+  key("Enter", { code: "Enter", nativeEvent: freshNative() }); // same physical cycle, no trusted release
+  expect(onQuery).not.toHaveBeenCalled();
+  call(input(), "onKeyUp", { key: "Enter", code: "Enter", nativeEvent: freshNative() });
+  key("Enter", { code: "Enter", nativeEvent: freshNative() });
+  expect(onQuery).toHaveBeenCalledExactlyOnceWith("2015 LeBron");
+});
+
+it("does not use a synthetic composition end or an unrelated release to authorize an early draft", () => {
+  const { onQuery } = mountNativeComparison("2015 LeBron");
+  call(input(), "onCompositionStart", { nativeEvent: freshNative() });
+  key(" ", { code: "Space", nativeEvent: freshNative({ isComposing: true }) });
+  call(input(), "onKeyUp", { key: "Space", code: "Space", nativeEvent: freshNative({ isTrusted: false }) });
+  call(input(), "onCompositionEnd", { nativeEvent: freshNative({ isTrusted: false }) });
+  call(input(), "onKeyUp", { key: "Shift", code: "ShiftRight", nativeEvent: freshNative() });
+  key("Enter", { code: "Enter", nativeEvent: freshNative() });
+  expect(onQuery).not.toHaveBeenCalled();
+});
+
+it("can deliberately confirm on the first independent Enter after leaving and refocusing", () => {
+  const { onQuery } = mountNativeComparison("2015 LeBron");
+  call(input(), "onCompositionStart", { nativeEvent: freshNative() });
+  key("2", { code: "Digit2", nativeEvent: freshNative({ isComposing: true }) });
+  call(input(), "onBlur", { nativeEvent: freshNative() });
+  call(input(), "onFocus", { nativeEvent: freshNative() });
+  key("Enter", { code: "Enter", repeat: true, nativeEvent: freshNative() });
+  expect(onQuery).not.toHaveBeenCalled();
+  call(input(), "onKeyUp", { key: "Enter", code: "Enter", nativeEvent: freshNative() });
+  key("Enter", { code: "Enter", nativeEvent: freshNative() });
+  expect(onQuery).toHaveBeenCalledExactlyOnceWith("2015 LeBron");
+});
+
+it("keeps an anonymous IME key guarded until a distinct trusted key cycle", () => {
+  const { onQuery } = mountNativeComparison("2015 LeBron");
+  key("Process", { code: "Unidentified", keyCode: 229, nativeEvent: freshNative() });
+  call(input(), "onCompositionEnd", { nativeEvent: freshNative({ isTrusted: false }) });
+  call(input(), "onKeyUp", { key: "Shift", code: "ShiftLeft", nativeEvent: freshNative() });
+  key("Enter", { code: "Enter", nativeEvent: freshNative() });
+  expect(onQuery).not.toHaveBeenCalled();
+  call(input(), "onKeyUp", { key: "Enter", code: "Enter", nativeEvent: freshNative() });
+  key("Enter", { code: "Enter", nativeEvent: freshNative() });
+  expect(onQuery).toHaveBeenCalledExactlyOnceWith("2015 LeBron");
+});
+
+it("reserves the same feedback space for an early draft, its request, and the populated list", () => {
+  mountNativeComparison("Jordan");
+  const area = () => nodes(tree).find(n => Object.hasOwn(n.props, "data-compare-draft-feedback"));
+  const before = area()?.props.className;
+  expect(area()?.type).toBe("div");
+  expect(before).toContain("col-span-full");
+  key("Enter", { code: "Enter", nativeEvent: freshNative() });
+  expect(area()?.props.className).toBe(before);
+  update({ searchPhase: "ready", results: [curry, seth, season] });
+  expect(area()?.props.className).toBe(before);
+  expect(options()).toHaveLength(3);
+});
+
+it.each([
+  { selected: " ", code: "Space", slot: 1 },
+  { selected: "2", code: "Digit2", slot: 2 },
+])("allows the next Enter when $code lifts while composing before a trusted composition end", ({ selected, code, slot }) => {
+  const draft = slot === 1 ? "2015 LeBron" : "2017 Harden";
+  const { onQuery } = mountNativeComparison(draft);
+  update({ linkSlot: slot });
+  call(input(), "onCompositionStart", { nativeEvent: freshNative() });
+  key(selected, { code, nativeEvent: freshNative({ isComposing: true }) });
+  call(input(), "onKeyUp", { key: selected, code, nativeEvent: freshNative({ isComposing: true }) });
+  expect(onQuery).not.toHaveBeenCalled();
+  call(input(), "onCompositionEnd", { nativeEvent: freshNative() });
+  expect(onQuery).not.toHaveBeenCalled();
+  key("Enter", { code: "Enter", nativeEvent: freshNative() });
+  expect(onQuery).toHaveBeenCalledExactlyOnceWith(draft);
+});
+
+it.each([
+  { selected: "a", code: "KeyA", beforeEnd: false, ctrlKey: false },
+  { selected: "a", code: "KeyA", beforeEnd: true, ctrlKey: false },
+  { selected: " ", code: "Space", beforeEnd: false, ctrlKey: true },
+  { selected: "2", code: "Digit2", beforeEnd: true, ctrlKey: true },
+])("does not treat $code with ctrl=$ctrlKey as a definite selection (release first=$beforeEnd)", ({ selected, code, beforeEnd, ctrlKey }) => {
+  const { onQuery } = mountNativeComparison("2017 Harden");
+  call(input(), "onCompositionStart", { nativeEvent: freshNative() });
+  key(selected, { code, ctrlKey, nativeEvent: freshNative({ isComposing: true }) });
+  const end = () => call(input(), "onCompositionEnd", { nativeEvent: freshNative() });
+  if (!beforeEnd) end();
+  call(input(), "onKeyUp", { key: selected, code, nativeEvent: freshNative({ isComposing: beforeEnd }) });
+  if (beforeEnd) end();
+  key("Enter", { code: "Enter", nativeEvent: freshNative() });
+  expect(onQuery).not.toHaveBeenCalled();
+});
+
+it("does not let a matched early selection release stand in for a trustworthy composition end", () => {
+  const { onQuery } = mountNativeComparison("2015 LeBron");
+  call(input(), "onCompositionStart", { nativeEvent: freshNative() });
+  key(" ", { code: "Space", nativeEvent: freshNative({ isComposing: true }) });
+  call(input(), "onKeyUp", { key: " ", code: "Space", nativeEvent: freshNative({ isComposing: true }) });
+  call(input(), "onCompositionEnd", { nativeEvent: freshNative({ isTrusted: false }) });
+  key("Enter", { code: "Enter", nativeEvent: freshNative() });
+  expect(onQuery).not.toHaveBeenCalled();
 });

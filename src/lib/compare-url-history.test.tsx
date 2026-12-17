@@ -61,6 +61,14 @@ vi.mock('react', async original => ({
       runtime.effects.push({ index, effect: { run, deps }, old });
     }
   },
+  useLayoutEffect: (run: Effect['run'], deps?: readonly unknown[]) => {
+    const index = runtime.cursor++;
+    const slot = runtime.hooks[index];
+    const old = slot?.kind === 'effect' ? slot.value : undefined;
+    if (!old || !deps || deps.length !== old.deps?.length || deps.some((d, i) => !Object.is(d, old.deps?.[i]))) {
+      runtime.effects.push({ index, effect: { run, deps }, old });
+    }
+  },
 }));
 vi.mock('next/navigation', () => ({ useSearchParams: () => new URLSearchParams(runtime.query) }));
 vi.mock('@/components/LocaleProvider', () => ({ useLocale: () => ({ locale: runtime.locale, t: runtime.locale === 'zh' ? zh : en }) }));
@@ -69,6 +77,7 @@ import CompareClient, { ThreeWayCompare, type PlayerData } from '@/app/compare/C
 
 type BoxProps = {
   linkPhase?: string; onLinkRetry?: () => void;
+  earlyDraft?: string | null; onEarlyDraft?: (value: string) => void;
   searchPhase?: string; onRetry?: () => void;
   player: PlayerData | null; query: string; results: PlayerData[]; compact?: boolean;
   onPick: (p: PlayerData) => void; onQuery: (q: string) => void; onClear?: () => void;
@@ -171,7 +180,7 @@ function mount(query = '') {
 }
 function unmount() {
   if (!runtime.mounted) return;
-  for (const slot of runtime.hooks) if (slot.kind === 'effect') slot.value.cleanup?.();
+  for (const slot of runtime.hooks) if (slot?.kind === 'effect') slot.value.cleanup?.();
   runtime.mounted = false;
 }
 function replayEffects() {
@@ -945,4 +954,51 @@ it("reports a new immediate failure without reusing its old slow action", async 
   expect(boxes()[0].player).toEqual(curry);
   expect(fetcher).toHaveBeenCalledTimes(3);
   expect(replace).not.toHaveBeenCalled();
+});
+
+
+it("keeps the two early drafts local through swap and confirms only the affected slot", async () => {
+  mount(); await settle();
+  boxes()[0].onEarlyDraft!("2015 LeBron");
+  boxes()[1].onEarlyDraft!("2017 Harden"); flush();
+  await vi.advanceTimersByTimeAsync(350); await settle();
+  expect(fetcher).not.toHaveBeenCalled();
+  swap(); await settle();
+  expect(boxes().slice(0, 2).map(x => x.earlyDraft)).toEqual(["2017 Harden", "2015 LeBron"]);
+  expect(replace).not.toHaveBeenCalled();
+  boxes()[1].onQuery(boxes()[1].earlyDraft!); flush();
+  await vi.advanceTimersByTimeAsync(350); await settle();
+  expect(fetcher.mock.calls.map(([url]) => new URL(url, "https://example.test").searchParams.get("q"))).toEqual(["2015 LeBron"]);
+  expect(boxes()[0].earlyDraft).toBe("2017 Harden");
+  expect(actualURL.search).toBe("");
+});
+
+it("discards untouched early text on incoming history and a selected preset", async () => {
+  mount(); await settle(); boxes()[0].onEarlyDraft!("private draft"); flush();
+  navigate("p1=893-1995"); await settle();
+  expect(boxes()[0].earlyDraft).toBeNull();
+  expect(boxes()[0].player).toBe(jordan);
+  back(); await settle();
+  expect(boxes()[0].earlyDraft).toBeNull();
+  boxes()[1].onEarlyDraft!("another draft"); flush();
+  preset("LeBron vs Curry"); await settle();
+  await vi.advanceTimersByTimeAsync(350); await settle();
+  expect(boxes().slice(0, 2).map(x => x.earlyDraft)).toEqual([null, null]);
+  expect(fetcher.mock.calls.map(([url]) => new URL(url, "https://example.test").searchParams.get("q")).filter(Boolean)).toEqual(["LeBron", "Curry"]);
+});
+
+it("moves an early name and a linked lookup without conflating either slot identity", async () => {
+  const pending = deferred<ReturnType<typeof response>>();
+  fetcher.mockReturnValueOnce(pending.promise);
+  mount("p1=893-1995"); await settle();
+  boxes()[1].onEarlyDraft!("private draft"); flush();
+  swap(); await settle();
+  expect(boxes()[0].earlyDraft).toBe("private draft");
+  expect(boxes()[1].earlyDraft).toBeNull();
+  expect(actualURL.search).toBe("?p2=893-1995");
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  pending.resolve(response(jordan)); await settle();
+  expect(boxes()[1].player).toBe(jordan);
+  expect(boxes()[0].player).toBeNull();
+  expect(boxes()[0].earlyDraft).toBe("private draft");
 });
