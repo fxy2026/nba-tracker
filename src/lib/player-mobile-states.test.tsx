@@ -13,6 +13,7 @@ vi.mock("react", async importOriginal => ({
   ...await importOriginal<typeof import("react")>(),
   useEffect: vi.fn(),
   useMemo: (calculate: () => unknown) => calculate(),
+  useRef: (initial: unknown) => ({ current: initial }),
   useState: (initial: unknown) => {
     const index = state.index++;
     if (index === 0) return [{ ...(initial as object), data: state.data, loading: state.loading, error: state.error }, vi.fn()];
